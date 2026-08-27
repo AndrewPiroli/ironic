@@ -279,7 +279,8 @@ static bool previouslyRunning = false;
 static bool running = false;
 static bool started = false;
 static bool singleStep = false;
-static bool gotIRQ = false;
+static bool irqState = false;
+static bool prevIRQState = false;
 static uint32_t breakpoints[NUM_BREAKPOINTS];
 static bool breakpointsActive[NUM_BREAKPOINTS];
 static uint32_t watchpoints[NUM_WATCHPOINTS];
@@ -912,7 +913,7 @@ static void debugger(struct ppcemu_state *emu) {
 		if (started) {
 			confirmed = dbgConfirm("The emulated Broadway is already running, would you like to restart it?", true);
 			if (confirmed) {
-				/* TODO: reset */
+				ppcemu_reset(emu);
 				running = true;
 			}
 			ppcemu_set_timing_mode(emu, PPCEMU_TIMING_MODE_RT);
@@ -952,18 +953,18 @@ static void emuStep(struct ppcemu_state *emu) {
 	uint32_t pc;
 	int i;
 
-	if (!gotIRQ && (++irqPollCounter & 0x3ff) == 0)
+	pc = ppcemu_get_pc(emu);
+
+	if (!irqState && (++irqPollCounter & 0x3ff) == 0)
 		IPC_PollFlipperIrq();
 
-	if (gotIRQ) {
-		ppcemu_external_interrupt(emu);
-		gotIRQ = false;
+	if (irqState ^ prevIRQState) {
+		ppcemu_external_interrupt(emu, irqState);
+		prevIRQState = irqState;
 	}
 
 	/* check for breakpoints */
 	if (!continuePastBP) {
-		pc = ppcemu_get_pc(emu);
-
 		for (i = 0; i < NUM_BREAKPOINTS; i++) {
 			if (pc == breakpoints[i] && breakpointsActive[i]) { /* breakpoint hit */
 				running = false;
@@ -982,8 +983,8 @@ static void emuStep(struct ppcemu_state *emu) {
 	ppcemu_step(emu);
 }
 
-static void irqHandler(void) {
-	gotIRQ = true;
+static void irqHandler(bool asserted) {
+	irqState = asserted;
 }
 
 int main(int argc, char *argv[]) {

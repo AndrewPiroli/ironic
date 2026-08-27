@@ -38,7 +38,7 @@ enum {
 	IRONIC_DUMP_XFB = 17
 };
 
-typedef void (*IPC_IrqCallback)(void);
+typedef void (*IPC_IrqCallback)(bool asserted);
 
 extern int IPC_Init(void);
 extern void IPC_Cleanup(void);

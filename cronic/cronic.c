@@ -23,6 +23,7 @@ static ipc_msg_t msg;
 
 /* Flipper IRQ forwarding state */
 static bool irq_forwarding = false;
+static uint8_t prev_irq_flag = 0;
 static IPC_IrqCallback irq_callback = NULL;
 
 /*
@@ -59,8 +60,10 @@ static int ipc_recv_response(void *buf, int len) {
 	if (ipc_read_exact(&flag, 1) < 0)
 		return -1;
 
-	if (flag && irq_callback)
-		irq_callback();
+	if (irq_callback) {
+		irq_callback((bool)flag);
+		prev_irq_flag = flag;
+	}
 
 	return 0;
 }
@@ -79,8 +82,10 @@ static int ipc_recv_ok(void) {
 	if (buf[0] != 'O' || buf[1] != 'K')
 		return -1;
 
-	if (irq_forwarding && buf[2] && irq_callback)
-		irq_callback();
+	if (irq_forwarding && irq_callback && buf[2] ^ prev_irq_flag) {
+		irq_callback((bool)buf[2]);
+		prev_irq_flag = buf[2];
+	}
 	return 0;
 }
 
@@ -168,8 +173,10 @@ void IPC_PollFlipperIrq(void) {
 		return;
 	}
 
-	if (flag && irq_callback)
-		irq_callback();
+	if (irq_callback && flag ^ prev_irq_flag) {
+		irq_callback((bool)flag);
+		prev_irq_flag = flag;
+	}
 }
 
 uint8_t IPC_Read8(uint32_t addr) {
