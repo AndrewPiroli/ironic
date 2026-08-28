@@ -6,6 +6,7 @@ use anyhow::bail;
 
 use crate::bus::*;
 use crate::bus::prim::*;
+use crate::dev::MEM1_SIZE;
 
 /// Top-level read/write functions for performing physical memory accesses.
 impl Bus {
@@ -152,10 +153,30 @@ impl Bus {
 }
 
 impl Bus {
+    fn mem1_oob(off: usize, len: usize) -> bool {
+        off.saturating_add(len) > MEM1_SIZE as usize
+    }
+
     /// Dispatch a physical read access to some memory device.
     fn do_mem_read(&self, _access: AccessContext, dev: MemDevice, off: usize, width: BusWidth) -> anyhow::Result<BusPacket> {
         use MemDevice::*;
         use BusPacket::*;
+
+        let width_len = match width {
+            BusWidth::W => 4,
+            BusWidth::H => 2,
+            BusWidth::B => 1,
+            BusWidth::_32B => bail!("Invalid Access Width for memory reads"),
+        };
+        if dev == Mem1 && Self::mem1_oob(off, width_len) { // TODO: should this return entropy?
+            return Ok(match width {
+                BusWidth::W => Word(0xffff_ffff),
+                BusWidth::H => Half(0xffff),
+                BusWidth::B => Byte(0xff),
+                BusWidth::_32B => unreachable!(),
+            });
+        }
+
         let target_ref = match dev {
             MaskRom => &self.mrom,
             Sram0   => &self.sram0,
@@ -167,7 +188,7 @@ impl Bus {
             BusWidth::W => Word(target_ref.read::<u32>(off)?),
             BusWidth::H => Half(target_ref.read::<u16>(off)?),
             BusWidth::B => Byte(target_ref.read::<u8>(off)?),
-            _ => bail!("Invalid read width"),
+            BusWidth::_32B => unreachable!(),
         })
     }
 
@@ -175,6 +196,17 @@ impl Bus {
     fn do_mem_write(&mut self, _access: AccessContext, dev: MemDevice, off: usize, msg: BusPacket) -> anyhow::Result<()> {
         use MemDevice::*;
         use BusPacket::*;
+
+        let width_len = match msg {
+            Word(_) => 4,
+            Half(_) => 2,
+            Byte(_) => 1,
+            _ => bail!("Invalid write width"),
+        };
+        if dev == Mem1 && Self::mem1_oob(off, width_len) {
+            return Ok(());
+        }
+
         let target_ref = match dev {
             MaskRom => { bail!("Writes on mask ROM are unsupported"); },
             Sram0   => &mut self.sram0,
@@ -192,6 +224,9 @@ impl Bus {
     }
 
     fn do_mem_dma_write(&mut self, _access: AccessContext, dev: MemDevice, off: usize, buf: &[u8]) -> anyhow::Result<()> {
+        if dev == MemDevice::Mem1 && Self::mem1_oob(off, buf.len()) {
+            return Ok(());
+        }
         match dev {
             MemDevice::MaskRom => bail!("Bus error: DMA write on mask ROM"),
             MemDevice::Sram0 => self.sram0.write_buf(off, buf)?,
@@ -203,6 +238,10 @@ impl Bus {
     }
 
     fn do_mem_dma_read(&self, _access: AccessContext, dev: MemDevice, off: usize, buf: &mut [u8]) -> anyhow::Result<()> {
+        if dev == MemDevice::Mem1 && Self::mem1_oob(off, buf.len()) {
+            buf.fill(0xff);
+            return Ok(());
+        }
         match dev {
             MemDevice::MaskRom => bail!("Bus error: DMA read on mask ROM"),
             MemDevice::Sram0 => self.sram0.read_buf(off, buf)?,

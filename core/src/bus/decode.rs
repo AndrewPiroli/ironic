@@ -78,7 +78,11 @@ impl Bus {
             0x0c00 | 0x0d00 |
             0x0d80 | 0x0d8b => self.resolve_hlwd(addr),
 
-            0x0000..=0x017f => Some(MEM1_HANDLE),
+            // MEM1 is 24MiB, but some software (e.g. the GC IPL for MIOS) relies on OOB accesses
+            // working.  Such software is objectively broken, but on real hardware it does
+            // technically work, so for compatibility, permit it here.  Data written never actually
+            // goes anywhere, and reads return garbage.
+            0x0000..=0x01ff => Some(MEM1_HANDLE),
             0x1000..=0x13ff => Some(MEM2_HANDLE),
 
             _ => None,
