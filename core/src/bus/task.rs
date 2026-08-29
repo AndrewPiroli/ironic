@@ -35,6 +35,9 @@ pub enum BusTask {
     /// DI's DISR was written to (status W1C and/or mask bits) - recompute
     /// whether its PI line should still be asserted.
     DiIrqSync,
+
+    /// SI COMCSR written to, recompute PI line
+    SiIrqSync,
 }
 
 /// An entry kept by the [Bus], representing some task to-be-completed.

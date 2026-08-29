@@ -246,6 +246,7 @@ impl Bus {
                     BusTask::PiFifo(burst) => self.handle_task_pi_fifo(burst)?,
                     BusTask::Di { error, dma } => self.handle_task_di(error, dma)?,
                     BusTask::DiIrqSync => self.handle_task_di_irq_sync(),
+                    BusTask::SiIrqSync => self.handle_task_si_irq_sync(),
                 }
             } else {
                 idx += 1;
