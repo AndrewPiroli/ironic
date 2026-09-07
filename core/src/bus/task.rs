@@ -41,6 +41,9 @@ pub enum BusTask {
 
     /// SI COMCSR written to, recompute PI line
     SiIrqSync,
+
+    /// VI DIx register was written to, recompute PI line
+    ViIrqSync,
 }
 
 /// An entry kept by the [Bus], representing some task to-be-completed.

@@ -11,7 +11,6 @@ const DI_ENABLE: u32 = 1 << 28;
 const DI_VERTICAL_SHIFT: u32 = 16;
 const DI_VERTICAL_MASK: u32 = 0x03ff << DI_VERTICAL_SHIFT;
 const DI_HORIZONTAL_MASK: u32 = 0x03ff;
-const DI_WRITABLE_MASK: u32 = !DI_STATUS;
 
 /// Legacy Video Interface
 ///
@@ -202,6 +201,14 @@ impl VideoInterface {
             }
         }
         if let Some(idx) = self.dequeue_pending_di() {
+            let reg = match idx {
+                0 => &mut self.di0,
+                1 => &mut self.di1,
+                2 => &mut self.di2,
+                3 => &mut self.di3,
+                _ => unreachable!(),
+            };
+            *reg |= DI_STATUS;
             debug!(target: "VI", "Firing DI{}", idx);
         }
     }
@@ -242,36 +249,19 @@ impl VideoInterface {
         (vertical as u16, horizontal as u16)
     }
 
-    fn current_position(&self) -> u64 {
-        let frame_dots = self.frame_dots();
-        if frame_dots == 0 {
-            return 0;
-        }
-        self.dot_ticks % frame_dots
-    }
-
-    fn di_status_live(&self, reg: u32) -> bool {
-        let di = DisplayInterrupt::new(reg);
-        di.enabled() && self.current_position() >= di.position(self.frame_lines())
-    }
-
-    fn di_register_for_read(&self, reg: u32) -> u32 {
-        (reg & DI_WRITABLE_MASK) | if self.di_status_live(reg) { DI_STATUS } else { 0 }
-    }
-
     pub fn irq_pending(&self) -> bool {
         [self.di0, self.di1, self.di2, self.di3]
             .into_iter()
-            .any(|reg| self.di_status_live(reg))
+            .any(|reg| (reg & DI_STATUS) != 0 && (reg & DI_ENABLE) != 0)
     }
 
     fn write_di_register(reg: &mut u32, val: u32) {
-        *reg = val & DI_WRITABLE_MASK;
+        *reg = val;
     }
 
     fn write_di_register_hi(reg: &mut u32, val: u16) {
         let hi = (val as u32) << 16;
-        *reg = (*reg & 0x0000ffff) | (hi & DI_WRITABLE_MASK);
+        *reg = (*reg & 0x0000ffff) | hi;
     }
 
     fn write_di_register_lo(reg: &mut u32, val: u16) {
@@ -315,13 +305,13 @@ impl MmioDeviceMultiWidth for VideoInterface {
             0x2a => (self.bfbr & 0xffff) as u16,
             0x2c => beam_position.unwrap().0,
             0x2e => beam_position.unwrap().1,
-            0x30 => (self.di_register_for_read(self.di0) >> 16) as u16,
+            0x30 => (self.di0 >> 16) as u16,
             0x32 => (self.di0 & 0xffff) as u16,
-            0x34 => (self.di_register_for_read(self.di1) >> 16) as u16,
+            0x34 => (self.di1 >> 16) as u16,
             0x36 => (self.di1 & 0xffff) as u16,
-            0x38 => (self.di_register_for_read(self.di2) >> 16) as u16,
+            0x38 => (self.di2 >> 16) as u16,
             0x3a => (self.di2 & 0xffff) as u16,
-            0x3c => (self.di_register_for_read(self.di3) >> 16) as u16,
+            0x3c => (self.di3 >> 16) as u16,
             0x3e => (self.di3 & 0xffff) as u16,
             0x40 => (self.dl0 >> 16) as u16,
             0x42 => (self.dl0 & 0xffff) as u16,
@@ -382,10 +372,10 @@ impl MmioDeviceMultiWidth for VideoInterface {
                 let (vertical, horizontal) = beam_position.unwrap();
                 ((vertical as u32) << 16) | horizontal as u32
             },
-            0x30 => self.di_register_for_read(self.di0),
-            0x34 => self.di_register_for_read(self.di1),
-            0x38 => self.di_register_for_read(self.di2),
-            0x3c => self.di_register_for_read(self.di3),
+            0x30 => self.di0,
+            0x34 => self.di1,
+            0x38 => self.di2,
+            0x3c => self.di3,
             0x40 => self.dl0,
             0x44 => self.dl1,
             0x48 => ((self.hsw as u32) << 16) | (self.hsr as u32),
@@ -413,6 +403,20 @@ impl MmioDeviceMultiWidth for VideoInterface {
     }
 
     fn write16(&mut self, _access: AccessContext, off: usize, val: u16) -> anyhow::Result<Option<BusTask>> {
+        if matches!(off, 0x30 | 0x32 | 0x34 | 0x36 | 0x38 | 0x3a | 0x3c | 0x3e) {
+            match off {
+                0x30 => Self::write_di_register_hi(&mut self.di0, val),
+                0x32 => Self::write_di_register_lo(&mut self.di0, val),
+                0x34 => Self::write_di_register_hi(&mut self.di1, val),
+                0x36 => Self::write_di_register_lo(&mut self.di1, val),
+                0x38 => Self::write_di_register_hi(&mut self.di2, val),
+                0x3a => Self::write_di_register_lo(&mut self.di2, val),
+                0x3c => Self::write_di_register_hi(&mut self.di3, val),
+                0x3e => Self::write_di_register_lo(&mut self.di3, val),
+                _ => unreachable!(),
+            }
+            return Ok(Some(BusTask::ViIrqSync));
+        }
         match off {
             0x00 => self.vtr = val,
             0x02 => {
@@ -450,14 +454,6 @@ impl MmioDeviceMultiWidth for VideoInterface {
             0x2a => { self.bfbr &= 0xffff0000; self.bfbr |= val as u32; },
             0x2c => warn!(target: "VI", "Writing to DPV makes no sense"),
             0x2e => warn!(target: "VI", "Writing to DPH makes no sense"),
-            0x30 => Self::write_di_register_hi(&mut self.di0, val),
-            0x32 => Self::write_di_register_lo(&mut self.di0, val),
-            0x34 => Self::write_di_register_hi(&mut self.di1, val),
-            0x36 => Self::write_di_register_lo(&mut self.di1, val),
-            0x38 => Self::write_di_register_hi(&mut self.di2, val),
-            0x3a => Self::write_di_register_lo(&mut self.di2, val),
-            0x3c => Self::write_di_register_hi(&mut self.di3, val),
-            0x3e => Self::write_di_register_lo(&mut self.di3, val),
             0x40 => { self.dl0 &= 0x0000ffff; self.dl0 |= (val as u32) << 16; },
             0x42 => { self.dl0 &= 0xffff0000; self.dl0 |= val as u32; },
             0x44 => { self.dl1 &= 0x0000ffff; self.dl1 |= (val as u32) << 16; },
@@ -505,6 +501,16 @@ impl MmioDeviceMultiWidth for VideoInterface {
     }
 
     fn write32(&mut self, _access: AccessContext, off: usize, val: u32) -> anyhow::Result<Option<BusTask>> {
+        if matches!(off, 0x30 | 0x34 | 0x38 | 0x3c) {
+            match off {
+                0x30 => Self::write_di_register(&mut self.di0, val),
+                0x34 => Self::write_di_register(&mut self.di1, val),
+                0x38 => Self::write_di_register(&mut self.di2, val),
+                0x3c => Self::write_di_register(&mut self.di3, val),
+                _ => unreachable!(),
+            }
+            return Ok(Some(BusTask::ViIrqSync));
+        }
         match off {
             0x00 => { self.vtr = (val >> 16) as u16; self.dcr = (val & 0xffff) as u16; },
             0x04 => self.htr0 = val,
@@ -518,10 +524,6 @@ impl MmioDeviceMultiWidth for VideoInterface {
             0x24 => self.bfbl = val,
             0x28 => self.bfbr = val,
             0x2c => warn!(target: "VI", "Writing to DPV/DPH makes no sense"),
-            0x30 => Self::write_di_register(&mut self.di0, val),
-            0x34 => Self::write_di_register(&mut self.di1, val),
-            0x38 => Self::write_di_register(&mut self.di2, val),
-            0x3c => Self::write_di_register(&mut self.di3, val),
             0x40 => self.dl0 = val,
             0x44 => self.dl1 = val,
             0x48 => { self.hsw = (val >> 16) as u16; self.hsr = (val & 0xffff) as u16; },
@@ -556,6 +558,11 @@ pub fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
 }
 
 impl Bus {
+    pub fn handle_task_vi_irq_sync(&mut self) {
+        let irq = self.hlwd.vi.irq_pending();
+        self.hlwd.pi.set_level(crate::dev::hlwd::compat::pi::FlipperIrq::Vi, irq);
+    }
+
     pub fn dump_xfb(&self) -> Box<[u8]> {
         use crate::dev::hlwd::compat::vi::ycbcr_to_rgb;
         use bmp::{Image, Pixel, px};
