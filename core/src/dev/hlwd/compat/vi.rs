@@ -1,10 +1,5 @@
 use anyhow::bail;
 use log::{debug, info, warn};
-use parking_lot::RwLock;
-
-use std::sync::Arc;
-use std::thread::{self, Builder, JoinHandle};
-use std::time::{Duration, Instant};
 
 use crate::bus::Bus;
 use crate::bus::prim::*;
@@ -56,8 +51,8 @@ pub struct VideoInterface {
     pub dpv: u16,
     /// current horizontal Position (of raster beam) (?)
     pub dph: u16,
-    /// Start of the frame currently being scheduled by the VI thread.
-    beam_epoch: Option<Instant>,
+    /// Video dot clock tick count for VI timing
+    dot_ticks: u64,
     /// Display Interrupt 0
     pub di0: u32,
     /// Display Interrupt 1
@@ -131,59 +126,14 @@ impl DisplayInterrupt {
         self.reg & DI_HORIZONTAL_MASK
     }
 
-    fn frame_offset(self, frame_duration: Duration, frame_lines: u32) -> Duration {
+    fn position(self, frame_lines: u32) -> u64 {
         let line = self.vertical().min(frame_lines.saturating_sub(1));
         let dot = self.horizontal().min(1023);
-        let position = (line as u128 * 1024) + dot as u128;
-        let frame = frame_lines as u128 * 1024;
-        let nanos = frame_duration.as_nanos() * position / frame;
-        Duration::from_nanos(nanos as u64)
+        (line as u64 * 1024) + dot as u64
     }
 }
 
 impl VideoInterface {
-    pub fn spawn_irq_thread(bus: Arc<RwLock<Bus>>) -> std::io::Result<JoinHandle<()>> {
-        Builder::new().name("ViThread".to_owned()).spawn(move || {
-            loop {
-                let frame_start = Instant::now();
-                let (frame_duration, frame_lines, mut interrupts) = {
-                    let mut bus = bus.write();
-                    bus.hlwd.vi.beam_epoch = Some(frame_start);
-                    let frame_duration = bus.hlwd.vi.frame_duration();
-                    let frame_lines = bus.hlwd.vi.frame_lines();
-                    let interrupts = bus.hlwd.vi.display_interrupts();
-                    (frame_duration, frame_lines, interrupts)
-                };
-
-                interrupts.sort_by_key(|di| di.frame_offset(frame_duration, frame_lines));
-
-                for di in interrupts {
-                    let event_at = frame_start + di.frame_offset(frame_duration, frame_lines);
-                    if let Some(delay) = event_at.checked_duration_since(Instant::now()) {
-                        thread::sleep(delay);
-                    }
-
-                    let mut bus = bus.write();
-                    let hlwd = &mut bus.hlwd;
-                    if hlwd.vi.fire_display_interrupt(di.idx) {
-                        debug!(target: "VI", "Firing DI{}", di.idx);
-                    }
-                }
-
-                if let Some(delay) = (frame_start + frame_duration).checked_duration_since(Instant::now()) {
-                    thread::sleep(delay);
-                }
-            }
-        })
-    }
-
-    fn frame_duration(&self) -> Duration {
-        match (self.dcr & 0x0300) >> 8 {
-            1 => Duration::from_millis(20),
-            _ => Duration::from_millis(16),
-        }
-    }
-
     fn frame_lines(&self) -> u32 {
         match (self.dcr & 0x0300) >> 8 {
             1 => 625,
@@ -191,36 +141,75 @@ impl VideoInterface {
         }
     }
 
-    fn beam_position(&self) -> (u16, u16) {
-        let Some(frame_start) = self.beam_epoch else {
-            return (1, 1);
-        };
-
-        let frame_duration = self.frame_duration();
-        let frame_lines = self.frame_lines() as u128;
-        let dots_per_line = 1024_u128;
-        let frame_dots = frame_lines * dots_per_line;
-        let elapsed_nanos = Instant::now()
-            .saturating_duration_since(frame_start)
-            .as_nanos()
-            % frame_duration.as_nanos();
-        let position = elapsed_nanos * frame_dots / frame_duration.as_nanos();
-
-        // Both beam-position registers are one-based on the real VI.
-        let vertical = 1 + position / dots_per_line;
-        let horizontal = 1 + position % dots_per_line;
-        (vertical as u16, horizontal as u16)
+    fn frame_dots(&self) -> u64 {
+        self.frame_lines() as u64 * 1024
     }
 
-    fn display_interrupts(&self) -> Vec<DisplayInterrupt> {
-        [self.di0, self.di1, self.di2, self.di3]
-            .into_iter()
-            .enumerate()
-            .filter_map(|(idx, reg)| {
-                let intr = DisplayInterrupt::new(idx, reg);
-                if intr.enabled() { Some(intr) } else { None }
-            })
-            .collect()
+    /// Advance VI's clock by `dots` ticks and fire any display interrupts
+    /// whose target position gets crossed along the way.
+    pub fn step(&mut self, dots: u64) {
+        if dots == 0 {
+            return;
+        }
+
+        let frame_dots = self.frame_dots();
+        if frame_dots == 0 {
+            self.dot_ticks += dots;
+            return;
+        }
+
+        let old_ticks = self.dot_ticks;
+        let new_ticks = old_ticks + dots;
+        self.dot_ticks = new_ticks;
+
+        let old_frame = old_ticks / frame_dots;
+        let new_frame = new_ticks / frame_dots;
+
+        if new_frame == old_frame {
+            self.fire_crossed(old_ticks % frame_dots, new_ticks % frame_dots);
+        } else {
+            self.fire_crossed(old_ticks % frame_dots, frame_dots);
+            // Any frames fully skipped over in one step (only possible with a very large
+            // `dots`) still need every interrupt in them fired exactly once.
+            for _ in 0..(new_frame - old_frame - 1) {
+                self.fire_crossed(0, frame_dots);
+            }
+            self.fire_crossed(0, new_ticks % frame_dots);
+        }
+    }
+
+    fn fire_crossed(&mut self, from: u64, to: u64) {
+        let frame_lines = self.frame_lines();
+        for idx in 0..4 {
+            let reg = match idx {
+                0 => self.di0,
+                1 => self.di1,
+                2 => self.di2,
+                3 => self.di3,
+                _ => unreachable!(),
+            };
+            let di = DisplayInterrupt::new(idx, reg);
+            if !di.enabled() {
+                continue;
+            }
+            let pos = di.position(frame_lines);
+            if pos >= from && pos < to && self.fire_display_interrupt(di.idx) {
+                debug!(target: "VI", "Firing DI{}", di.idx);
+            }
+        }
+    }
+
+    fn beam_position(&self) -> (u16, u16) {
+        let frame_dots = self.frame_dots();
+        if frame_dots == 0 {
+            return (1, 1);
+        }
+        let position = self.dot_ticks % frame_dots;
+
+        // Both beam-position registers are one-based on the real VI.
+        let vertical = 1 + position / 1024;
+        let horizontal = 1 + position % 1024;
+        (vertical as u16, horizontal as u16)
     }
 
     pub fn irq_pending(&self) -> bool {

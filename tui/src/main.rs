@@ -5,7 +5,6 @@ use gimli::BigEndian;
 use gimli::EndianSlice;
 use ironic_core::bus::*;
 use ironic_core::dev::hlwd::compat::exi::UsbGeckoDevice;
-use ironic_core::dev::hlwd::compat::vi::VideoInterface;
 use ironic_core::dev::hlwd::compat::ai::AudioInterface;
 use ironic_backend::interp::*;
 use ironic_backend::back::*;
@@ -125,7 +124,6 @@ fn main() -> anyhow::Result<()> {
     if args.no_cache {
         bus.write().cache_control.disable_permanently();
     }
-    let _vi_thread = VideoInterface::spawn_irq_thread(bus.clone()).unwrap();
     let _ai_thread = AudioInterface::spawn_sample_thread(bus.clone()).unwrap();
 
     // Setup panic hook
