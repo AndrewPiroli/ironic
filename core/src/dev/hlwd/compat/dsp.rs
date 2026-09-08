@@ -61,6 +61,8 @@ pub struct DigitalSignalProcessor {
     _reset: bool,
 
     boot_handshake_count: Option<u32>,
+
+    dspint_autoclear: Option<u32>,
 }
 impl Default for DigitalSignalProcessor {
     fn default() -> Self {
@@ -75,6 +77,8 @@ const CSR_ARINT: u16 = 0x0020;
 const CSR_ARINTMSK: u16 = 0x0040;
 const CSR_DSPINT: u16 = 0x0080;
 const CSR_DSPINTMSK: u16 = 0x0100;
+
+const DSPINT_AUTOCLEAR_DELAY: u32 = 64;
 
 impl DigitalSignalProcessor {
     pub fn new() -> Self {
@@ -123,6 +127,7 @@ impl DigitalSignalProcessor {
             boot_handshake_count: None,
             _dma_src_ptr: 0,
             _dma_dest_ptr: 0,
+            dspint_autoclear: None,
         }
     }
 
@@ -151,6 +156,17 @@ impl DigitalSignalProcessor {
         (cs & CSR_AIINT != 0 && cs & CSR_AIINTMSK != 0)
             || (cs & CSR_ARINT != 0 && cs & CSR_ARINTMSK != 0)
             || (cs & CSR_DSPINT != 0 && cs & CSR_DSPINTMSK != 0)
+    }
+
+    pub fn tick(&mut self, instrs: u32) {
+        if let Some(remaining) = self.dspint_autoclear {
+            if remaining <= instrs {
+                self.control_status &= !CSR_DSPINT;
+                self.dspint_autoclear = None;
+            } else {
+                self.dspint_autoclear = Some(remaining - instrs);
+            }
+        }
     }
 }
 
@@ -234,6 +250,7 @@ impl MmioDeviceMultiWidth for DigitalSignalProcessor {
                         self.mailbox_out_h = 0xdcd1;
                         self.mailbox_out_l = 0x0000;
                         self.control_status |= CSR_DSPINT;
+                        self.dspint_autoclear = Some(DSPINT_AUTOCLEAR_DELAY);
                     }
                 }
             },

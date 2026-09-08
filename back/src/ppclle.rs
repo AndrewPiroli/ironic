@@ -372,6 +372,9 @@ impl Backend for PpcEmu {
                     bus.hlwd.gx.pe.tick(RESET_POLL_INTERVAL);
                     let pe_irq = bus.hlwd.gx.pe.finish_pending();
                     bus.hlwd.pi.set_level(ironic_core::dev::hlwd::compat::pi::FlipperIrq::PeFinish, pe_irq);
+                    bus.hlwd.dsp.tick(RESET_POLL_INTERVAL);
+                    let dsp_irq = bus.hlwd.dsp.irq_pending();
+                    bus.hlwd.pi.set_level(ironic_core::dev::hlwd::compat::pi::FlipperIrq::Dsp, dsp_irq);
                 }
 
                 {
