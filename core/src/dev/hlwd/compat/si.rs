@@ -10,6 +10,16 @@ use crate::dev::hlwd::compat::pi::FlipperIrq;
 const COMCSR_TCINT:    u32 = 0x8000_0000;
 /// COMCSR Transfer-Complete Interrupt Mask.
 const COMCSR_TCINTMSK: u32 = 0x4000_0000;
+/// COMCSR Channel select.
+const COMCSR_CHANNEL_SHIFT: u32 = 1;
+const COMCSR_CHANNEL_MASK:  u32 = 0x3;
+/// COMCSR Communication-error (summary of errors in SISR)
+const COMCSR_COMERR: u32 = 0x2000_0000;
+
+/// No Response
+fn sisr_norep_bit(channel: u32) -> u32 {
+    0x08 << ((3 - channel) * 8)
+}
 
 /// Legacy Serial interface
 /// TODO: This is nowhere near accurrate, these registers all have real side effects.
@@ -90,21 +100,23 @@ impl MmioDevice for SerialInterface {
 
                     // set TCINT
                     new_val |= 0x8000_0000;
+
+                    let channel = (new_val >> COMCSR_CHANNEL_SHIFT) & COMCSR_CHANNEL_MASK;
+
+                    // No real controller is emulated here, so report NOREP
+                    new_val |= COMCSR_COMERR;
+                    self.sr |= sisr_norep_bit(channel);
                 }
 
                 self.comcsr = new_val;
                 return Ok(Some(BusTask::SiIrqSync));
             }
             0x38 => {
-                let mut new_val = val;
-
-                if new_val & 0x8000_0000 == 0x8000_0000 {
+                if val & 0x8000_0000 == 0x8000_0000 {
                     // WR=1, write all outbufs
                     // TODO: handle xfer
-                    new_val &= !0x8000_0000;
                 }
-
-                self.sr = new_val;
+                self.sr &= !(val & 0x7fff_ffff);
             },
             0x3c => self.exilk = val,
             0x80..=0xfc => self.iobuf[(off - 0x80) / 4] = val,
