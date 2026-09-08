@@ -42,6 +42,9 @@ pub enum BusTask {
     /// SI COMCSR written to, recompute PI line
     SiIrqSync,
 
+    /// EXI DMA transfer
+    ExiDma { channel: usize },
+
     /// VI DIx register was written to, recompute PI line
     ViIrqSync,
 }
