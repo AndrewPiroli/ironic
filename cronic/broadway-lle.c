@@ -470,6 +470,9 @@ Commands:\r\n\
 	set [target]		Set something.\r\n\
 		gpr [idx] [val]	Set GPR r[idx] to [val].\r\n\
 		spr [idx] [val]	Set SPR r[idx] to [val].\r\n\
+		mem [addr] [val]	Write [val] (32-bit) to [addr].\r\n\
+\r\n\
+	x, examine [addr]	Read and print the 32-bit word at [addr].\r\n\
 \r\n\
 	b, break [addr]		Set a breakpoint at [addr].\r\n\
 \r\n\
@@ -763,8 +766,58 @@ static void debugger(struct ppcemu_state *emu) {
 
 			ppcemu_set_spr(emu, idx, val);
 		}
+		else if (!strcmp(arg, "mem")) {
+			arg = strtok(NULL, " ");
+			if (!arg) {
+				puts("Missing address argument");
+				goto out;
+			}
+
+			addr = strtoul(arg, &tmp, 16);
+			if (tmp == arg) {
+				printf("Invalid address: %s\r\n", arg);
+				goto out;
+			}
+
+			arg = strtok(NULL, " ");
+			if (!arg) {
+				puts("Missing value argument");
+				goto out;
+			}
+
+			val = strtoul(arg, &tmp, 16);
+			if (tmp == arg) {
+				printf("Invalid value: %s\r\n", arg);
+				goto out;
+			}
+
+			IPC_Write32(~(0x3 << 30) & addr, val);
+			if (IPC_Err)
+				puts("IPC error while writing memory");
+			else
+				printf("Wrote 0x%08x to 0x%08x\r\n", val, addr);
+		}
 		else
 			printf("Unknown set target: %s\r\n", arg);
+	}
+	else if (!strcmp(cmd, "x") || !strcmp(cmd, "examine")) {
+		arg = strtok(NULL, " ");
+		if (!arg) {
+			puts("Missing address");
+			goto out;
+		}
+
+		addr = strtoul(arg, &tmp, 16);
+		if (tmp == arg) {
+			printf("Invalid address: %s\r\n", arg);
+			goto out;
+		}
+
+		val = ppcemu_le32_to_be32(IPC_Read32(~(0x3 << 30) & addr));
+		if (IPC_Err)
+			puts("IPC error while reading memory");
+		else
+			printf("0x%08x: 0x%08x\r\n", addr, val);
 	}
 	else if (!strcmp(cmd, "b") || !strcmp(cmd, "break")) {
 		arg = strtok(NULL, " ");
