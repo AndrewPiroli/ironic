@@ -58,13 +58,23 @@ pub struct DigitalSignalProcessor {
     _dma_src_ptr: u32,
     _dma_dest_ptr: u32,
     halt: bool,
-    _reset: bool
+    _reset: bool,
+
+    boot_handshake_count: Option<u32>,
 }
 impl Default for DigitalSignalProcessor {
     fn default() -> Self {
         Self::new()
     }
 }
+
+// CSR bits
+const CSR_AIINT: u16 = 0x0008;
+const CSR_AIINTMSK: u16 = 0x0010;
+const CSR_ARINT: u16 = 0x0020;
+const CSR_ARINTMSK: u16 = 0x0040;
+const CSR_DSPINT: u16 = 0x0080;
+const CSR_DSPINTMSK: u16 = 0x0100;
 
 impl DigitalSignalProcessor {
     pub fn new() -> Self {
@@ -81,7 +91,8 @@ impl DigitalSignalProcessor {
             unk_10: 0,
             ar_size: 0,
             unk_14: 0,
-            ar_mode: 0,
+            // SDK depends on bit0 to be set for something?
+            ar_mode: 0x0001,
             unk_18: 0,
             ar_refresh: 0,
             unk_1c: 0,
@@ -109,9 +120,37 @@ impl DigitalSignalProcessor {
             halt: false,
             _reset: false,
             _dma_dir: false,
+            boot_handshake_count: None,
             _dma_src_ptr: 0,
             _dma_dest_ptr: 0,
         }
+    }
+
+    /// Latch the programmed ARAM DMA and hand it to the bus to carry out (it only actually
+    /// moves data if ARAM emulation is enabled in the memory controller).
+    fn start_aram_dma(&mut self) -> BusTask {
+        let to_main = self.ar_dma_size_h & 0x8000 != 0;
+        let aram = (self.ar_dma_araddr_h as u32) << 16 | self.ar_dma_araddr_l as u32;
+        let main = (self.ar_dma_mmaddr_h as u32) << 16 | self.ar_dma_mmaddr_l as u32;
+        let len = (((self.ar_dma_size_h & 0x03ff) as u32) << 16 | self.ar_dma_size_l as u32) & !0x1f;
+        if to_main {
+            info!(target: "DSP", "ARAM DMA operation: transfer from ARAM to Main Memory: {aram:x} (ARAM) to {main:x} (Main Memory), {len:x} bytes");
+        }
+        else {
+            info!(target: "DSP", "ARAM DMA operation: transfer from Main Memory to ARAM: {aram:x} (ARAM) from {main:x} (Main Memory), {len:x} bytes");
+        }
+
+        // TODO: once emulating timing, raise ARDMASTAT for a bit first
+        self.arint_delay = Some(ARINT_DELAY);
+        BusTask::AramDma { to_main, aram, main, len }
+    }
+
+    /// Collapse all IRQ causes into the single PI IRQ line
+    pub fn irq_pending(&self) -> bool {
+        let cs = self.control_status;
+        (cs & CSR_AIINT != 0 && cs & CSR_AIINTMSK != 0)
+            || (cs & CSR_ARINT != 0 && cs & CSR_ARINTMSK != 0)
+            || (cs & CSR_DSPINT != 0 && cs & CSR_DSPINTMSK != 0)
     }
 }
 
@@ -178,9 +217,24 @@ impl MmioDeviceMultiWidth for DigitalSignalProcessor {
     fn write16(&mut self, _access: AccessContext, off: usize, val: u16) -> anyhow::Result<Option<BusTask>> {
         match off {
             0x00 => {
-                self.mailbox_in_h = val;
+                // Bit 15 means a CPU->DSP message is pending.  We don't run any real DSP firmware,
+                // yet, so pretend it's just consumed immediately
+                self.mailbox_in_h = val & 0x7fff;
                 if val & 0x8000 == 0 {
                     self.mailbox_out_h &= 0x7fff;
+                }
+
+                // Pretend to be the DSP ucode just enough to fool the SDK
+                // TODO: should probably just implement an actual DSP core emulator at some point
+                // before this gets too much more complicated
+                if let Some(count) = self.boot_handshake_count.as_mut() {
+                    *count += 1;
+                    if *count >= 10 {
+                        self.boot_handshake_count = None;
+                        self.mailbox_out_h = 0xdcd1;
+                        self.mailbox_out_l = 0x0000;
+                        self.control_status |= CSR_DSPINT;
+                    }
                 }
             },
             0x02 => self.mailbox_in_l = val,
@@ -211,7 +265,10 @@ impl MmioDeviceMultiWidth for DigitalSignalProcessor {
                 else if val & 0x0004 == 0x0000 && self.control_status & 0x0004 == 0x0004 {
                     info!(target: "DSP", "DSP Resumed");
                     self.halt = false;
-                    self.mailbox_out_h |= 0x8000;
+                    // Pretend to be the DSP ucode just enough to fool the SDK
+                    self.mailbox_out_h = 0x8071;
+                    self.mailbox_out_l = 0xfeed;
+                    self.boot_handshake_count = Some(0);
                 }
 
                 // sent interrupt bits
