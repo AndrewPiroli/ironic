@@ -564,47 +564,63 @@ impl Bus {
     }
 
     pub fn dump_xfb(&self) -> Box<[u8]> {
-        use crate::dev::hlwd::compat::vi::ycbcr_to_rgb;
-        use bmp::{Image, Pixel, px};
-        use core::ops::Deref;
-        let tfbl = self.hlwd.vi.tfbl;
-        let xfb_addr = if tfbl & 0x1000_0000 == 0x1000_0000 {
-            ((tfbl & 0x00ff_ffff) << 5) as usize
-        } else {
-            (tfbl.wrapping_sub(1)) as usize
-        };
-        let mem1 = self.mem1.data.deref();
+        self.hlwd.vi.dump_xfb(&self.mem1.data)
+    }
+}
 
-        let pcr = self.hlwd.vi.hsw;
+impl VideoInterface {
+    fn dump_xfb(&self, mem1: &[u8]) -> Box<[u8]> {
+        use bmp::{Image, Pixel, px};
+        // FBA is a byte address unless POB selects 32-byte units. XOF and
+        // other control bits are not part of the address.
+        let field_address = |reg: u32| {
+            let addr = (reg & 0x00ff_ffff) as usize;
+            if reg & 0x1000_0000 != 0 { addr << 5 } else { addr }
+        };
+        let mut fields = [field_address(self.tfbl), field_address(self.bfbl)];
+        let interlaced = self.dcr & (1 << 2) == 0;
+        // An odd vertical origin makes the bottom field contain the first
+        // image row (gcnfb swaps the bases and the preblanking bias together).
+        if interlaced && (self.vto & 0x3ff) > (self.vte & 0x3ff) {
+            fields.swap(0, 1);
+        }
+
+        let pcr = self.hsw;
         let wpl = ((pcr >> 8) & 0xff) as usize;
         let std = (pcr & 0xff) as usize;
         let width = wpl * 16;
         let stride = if std == 0 { width } else { std * 16 };
-
-        let height = ((self.hlwd.vi.vtr >> 4) & 0x3ff) as usize;
+        let field_height = ((self.vtr >> 4) & 0x3ff) as usize;
+        let field_count = if interlaced { 2 } else { 1 };
+        let height = field_height * field_count;
 
         if width == 0 || height == 0 {
             log::error!(target: "VI",
                 "XFB dump: VI not configured yet (PCR={pcr:04x}, VTR={:04x}, DCR={:04x})",
-                self.hlwd.vi.vtr, self.hlwd.vi.dcr,
+                self.vtr, self.dcr,
             );
             return Box::default();
         }
 
-        let len = stride * height * 2; // YUYV: 2 bytes/pixel, `stride` pixels/row
-        if xfb_addr.checked_add(len).is_none_or(|end| end > mem1.len()) {
-            log::error!(target: "VI",
-                "XFB dump: {width}x{height} (stride {stride}) @ {xfb_addr:08x} runs out of bounds",
-            );
-            return Box::default();
+        // STD is the distance between rows within a field, not necessarily
+        // the distance between adjacent output rows. Check each field's last
+        // visible row, without requiring padding after it.
+        let len = (field_height - 1) * stride * 2 + width * 2;
+        for &addr in &fields[..field_count] {
+            if addr.checked_add(len).is_none_or(|end| end > mem1.len()) {
+                log::error!(target: "VI",
+                    "XFB dump: {width}x{height} (field stride {stride}) @ {addr:08x} runs out of bounds",
+                );
+                return Box::default();
+            }
         }
 
         let mut img = Image::new(width as u32, height as u32);
         for row in 0..height {
-            let row_base = xfb_addr + row * stride * 2;
+            let row_base = fields[row % field_count] + (row / field_count) * stride * 2;
             for packed in 0..(width / 2) {
                 let off = row_base + packed * 4;
-                let (cb, y1, cr, y2) = (mem1[off], mem1[off + 1], mem1[off + 2], mem1[off + 3]);
+                let (y1, cb, y2, cr) = (mem1[off], mem1[off + 1], mem1[off + 2], mem1[off + 3]);
                 let (r, g, b) = ycbcr_to_rgb(y1, cb, cr);
                 img.set_pixel((packed * 2) as u32, row as u32, px!(r, g, b));
                 let (r, g, b) = ycbcr_to_rgb(y2, cb, cr);
