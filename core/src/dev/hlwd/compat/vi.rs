@@ -53,6 +53,11 @@ pub struct VideoInterface {
     pub dph: u16,
     /// Video dot clock tick count for VI timing
     dot_ticks: u64,
+    /// FIFO of DI register indices (0-3) detected as crossed by `fire_crossed()` but not
+    /// yet actually fired.
+    pending_di_queue: [usize; 4],
+    pending_di_head: usize,
+    pending_di_len: usize,
     /// Display Interrupt 0
     pub di0: u32,
     /// Display Interrupt 1
@@ -105,13 +110,12 @@ pub struct VideoInterface {
 
 #[derive(Debug, Clone, Copy)]
 struct DisplayInterrupt {
-    idx: usize,
     reg: u32,
 }
 
 impl DisplayInterrupt {
-    fn new(idx: usize, reg: u32) -> Self {
-        Self { idx, reg }
+    fn new(reg: u32) -> Self {
+        Self { reg }
     }
 
     fn enabled(self) -> bool {
@@ -188,15 +192,41 @@ impl VideoInterface {
                 3 => self.di3,
                 _ => unreachable!(),
             };
-            let di = DisplayInterrupt::new(idx, reg);
+            let di = DisplayInterrupt::new(reg);
             if !di.enabled() {
                 continue;
             }
             let pos = di.position(frame_lines);
-            if pos >= from && pos < to && self.fire_display_interrupt(di.idx) {
-                debug!(target: "VI", "Firing DI{}", di.idx);
+            if pos >= from && pos < to {
+                self.enqueue_pending_di(idx);
             }
         }
+        if let Some(idx) = self.dequeue_pending_di() {
+            debug!(target: "VI", "Firing DI{}", idx);
+        }
+    }
+
+    /// Pushes `idx` onto `pending_di_queue` if it isn't already waiting in it. The queue
+    /// only ever holds up to 4 entries (one per DI register).
+    fn enqueue_pending_di(&mut self, idx: usize) {
+        if self.pending_di_queue[..self.pending_di_len].contains(&idx) {
+            return;
+        }
+        if self.pending_di_len < self.pending_di_queue.len() {
+            let slot = (self.pending_di_head + self.pending_di_len) % 4;
+            self.pending_di_queue[slot] = idx;
+            self.pending_di_len += 1;
+        }
+    }
+
+    fn dequeue_pending_di(&mut self) -> Option<usize> {
+        if self.pending_di_len == 0 {
+            return None;
+        }
+        let idx = self.pending_di_queue[self.pending_di_head];
+        self.pending_di_head = (self.pending_di_head + 1) % 4;
+        self.pending_di_len -= 1;
+        Some(idx)
     }
 
     fn beam_position(&self) -> (u16, u16) {
@@ -212,26 +242,27 @@ impl VideoInterface {
         (vertical as u16, horizontal as u16)
     }
 
+    fn current_position(&self) -> u64 {
+        let frame_dots = self.frame_dots();
+        if frame_dots == 0 {
+            return 0;
+        }
+        self.dot_ticks % frame_dots
+    }
+
+    fn di_status_live(&self, reg: u32) -> bool {
+        let di = DisplayInterrupt::new(reg);
+        di.enabled() && self.current_position() >= di.position(self.frame_lines())
+    }
+
+    fn di_register_for_read(&self, reg: u32) -> u32 {
+        (reg & DI_WRITABLE_MASK) | if self.di_status_live(reg) { DI_STATUS } else { 0 }
+    }
+
     pub fn irq_pending(&self) -> bool {
         [self.di0, self.di1, self.di2, self.di3]
             .into_iter()
-            .any(|reg| (reg & DI_STATUS) != 0 && (reg & DI_ENABLE) != 0)
-    }
-
-    fn fire_display_interrupt(&mut self, idx: usize) -> bool {
-        let reg = match idx {
-            0 => &mut self.di0,
-            1 => &mut self.di1,
-            2 => &mut self.di2,
-            3 => &mut self.di3,
-            _ => return false,
-        };
-
-        let was_pending = (*reg & DI_STATUS) != 0;
-        let enabled = (*reg & DI_ENABLE) != 0;
-        *reg |= DI_STATUS;
-
-        enabled && !was_pending
+            .any(|reg| self.di_status_live(reg))
     }
 
     fn write_di_register(reg: &mut u32, val: u32) {
@@ -284,13 +315,13 @@ impl MmioDeviceMultiWidth for VideoInterface {
             0x2a => (self.bfbr & 0xffff) as u16,
             0x2c => beam_position.unwrap().0,
             0x2e => beam_position.unwrap().1,
-            0x30 => (self.di0 >> 16) as u16,
+            0x30 => (self.di_register_for_read(self.di0) >> 16) as u16,
             0x32 => (self.di0 & 0xffff) as u16,
-            0x34 => (self.di1 >> 16) as u16,
+            0x34 => (self.di_register_for_read(self.di1) >> 16) as u16,
             0x36 => (self.di1 & 0xffff) as u16,
-            0x38 => (self.di2 >> 16) as u16,
+            0x38 => (self.di_register_for_read(self.di2) >> 16) as u16,
             0x3a => (self.di2 & 0xffff) as u16,
-            0x3c => (self.di3 >> 16) as u16,
+            0x3c => (self.di_register_for_read(self.di3) >> 16) as u16,
             0x3e => (self.di3 & 0xffff) as u16,
             0x40 => (self.dl0 >> 16) as u16,
             0x42 => (self.dl0 & 0xffff) as u16,
@@ -351,10 +382,10 @@ impl MmioDeviceMultiWidth for VideoInterface {
                 let (vertical, horizontal) = beam_position.unwrap();
                 ((vertical as u32) << 16) | horizontal as u32
             },
-            0x30 => self.di0,
-            0x34 => self.di1,
-            0x38 => self.di2,
-            0x3c => self.di3,
+            0x30 => self.di_register_for_read(self.di0),
+            0x34 => self.di_register_for_read(self.di1),
+            0x38 => self.di_register_for_read(self.di2),
+            0x3c => self.di_register_for_read(self.di3),
             0x40 => self.dl0,
             0x44 => self.dl1,
             0x48 => ((self.hsw as u32) << 16) | (self.hsr as u32),
