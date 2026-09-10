@@ -567,35 +567,54 @@ impl Bus {
         use crate::dev::hlwd::compat::vi::ycbcr_to_rgb;
         use bmp::{Image, Pixel, px};
         use core::ops::Deref;
-        let _dcr = self.hlwd.vi.dcr;
-        let tfbl = (self.hlwd.vi.tfbl - 1) as usize;
-        let mut xfb_addr = tfbl;
-        if tfbl & 0x1000_0000 == 0x1000_0000 {
-            xfb_addr = (tfbl & !0x1000_0000) << 5;
-        }
+        let tfbl = self.hlwd.vi.tfbl;
+        let xfb_addr = if tfbl & 0x1000_0000 == 0x1000_0000 {
+            ((tfbl & 0x00ff_ffff) << 5) as usize
+        } else {
+            (tfbl.wrapping_sub(1)) as usize
+        };
         let mem1 = self.mem1.data.deref();
-        // fixme resolution detection
-        const FIXME_LEN: usize = FIXME_WIDTH * FIXME_HEIGHT as usize * 2;
-        const FIXME_HEIGHT: u32 = 480;
-        const FIXME_WIDTH: usize = 640;
-        let mut yuyv_bytes = vec![0u8;FIXME_LEN];
-        yuyv_bytes.copy_from_slice(&mem1[xfb_addr..xfb_addr + FIXME_LEN]);
-        let mut img = Image::new(FIXME_WIDTH as u32, FIXME_HEIGHT);
-        for packed_stride in 0..(FIXME_LEN / 4) {
-            let start_byte = packed_stride * 4;
-            let (cb, y1, cr, y2) = (yuyv_bytes[start_byte], yuyv_bytes[start_byte+1], yuyv_bytes[start_byte+2], yuyv_bytes[start_byte+3]);
-            let (r, g, b) = ycbcr_to_rgb(y1, cb, cr);
-            let (x, y) = ((packed_stride * 2) % FIXME_WIDTH, (packed_stride * 2) / FIXME_WIDTH);
-            img.set_pixel(x as u32, y as u32, px!(r, g ,b));
-            if x+1 < FIXME_WIDTH {
+
+        let pcr = self.hlwd.vi.hsw;
+        let wpl = ((pcr >> 8) & 0xff) as usize;
+        let std = (pcr & 0xff) as usize;
+        let width = wpl * 16;
+        let stride = if std == 0 { width } else { std * 16 };
+
+        let height = ((self.hlwd.vi.vtr >> 4) & 0x3ff) as usize;
+
+        if width == 0 || height == 0 {
+            log::error!(target: "VI",
+                "XFB dump: VI not configured yet (PCR={pcr:04x}, VTR={:04x}, DCR={:04x})",
+                self.hlwd.vi.vtr, self.hlwd.vi.dcr,
+            );
+            return Box::default();
+        }
+
+        let len = stride * height * 2; // YUYV: 2 bytes/pixel, `stride` pixels/row
+        if xfb_addr.checked_add(len).is_none_or(|end| end > mem1.len()) {
+            log::error!(target: "VI",
+                "XFB dump: {width}x{height} (stride {stride}) @ {xfb_addr:08x} runs out of bounds",
+            );
+            return Box::default();
+        }
+
+        let mut img = Image::new(width as u32, height as u32);
+        for row in 0..height {
+            let row_base = xfb_addr + row * stride * 2;
+            for packed in 0..(width / 2) {
+                let off = row_base + packed * 4;
+                let (cb, y1, cr, y2) = (mem1[off], mem1[off + 1], mem1[off + 2], mem1[off + 3]);
+                let (r, g, b) = ycbcr_to_rgb(y1, cb, cr);
+                img.set_pixel((packed * 2) as u32, row as u32, px!(r, g, b));
                 let (r, g, b) = ycbcr_to_rgb(y2, cb, cr);
-                img.set_pixel(x as u32 + 1, y as u32, px!(r, g, b));
+                img.set_pixel((packed * 2 + 1) as u32, row as u32, px!(r, g, b));
             }
         }
         // stupid
-        let mut cur = std::io::Cursor::new(Vec::with_capacity(FIXME_LEN + 64));
+        let mut cur = std::io::Cursor::new(Vec::with_capacity(width * height * 3 + 64));
         if let Err(e) = img.to_writer(&mut cur) {
-            log::error!("Failed to save XFB dump {e}");
+            log::error!(target: "VI", "Failed to save XFB dump {e}");
             return Box::default();
         }
         let mut ret = cur.into_inner();
