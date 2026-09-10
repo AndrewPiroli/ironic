@@ -69,13 +69,14 @@ impl AudioInterface {
             loop {
                 thread::sleep(Duration::from_micros(100));
 
-                let mut bus = bus.write();
-                let ai = &mut bus.hlwd.ai;
-                let unmasked = ai.control & AI_CONTROL_AIINTMSK != 0;
-                let target_hit = ai.int_timing != 0 && ai.live_sample_cnt() >= ai.int_timing;
-                if unmasked && target_hit && ai.control & AI_CONTROL_AIINT == 0 {
-                    debug!(target: "AI", "Firing AIINT (AISCNT={:x} >= AIIT={:x})", ai.live_sample_cnt(), ai.int_timing);
-                    ai.control |= AI_CONTROL_AIINT;
+                if let Some(mut bus) = bus.try_write() {
+                    let ai = &mut bus.hlwd.ai;
+                    let unmasked = ai.control & AI_CONTROL_AIINTMSK != 0;
+                    let target_hit = ai.int_timing != 0 && ai.live_sample_cnt() >= ai.int_timing;
+                    if unmasked && target_hit && ai.control & AI_CONTROL_AIINT == 0 {
+                        debug!(target: "AI", "Firing AIINT (AISCNT={:x} >= AIIT={:x})", ai.live_sample_cnt(), ai.int_timing);
+                        ai.control |= AI_CONTROL_AIINT;
+                    }
                 }
             }
         })
