@@ -427,11 +427,32 @@ impl Backend for InterpBackend {
         // let mut timer = Instant::now();
         loop {
             // Take ownership of the bus to deal with any pending tasks
-            {
+            let (shutdown_requested, reset_requested) = {
                 let mut bus = self.bus.write();
                 bus.step(self.cpu_cycle)?;
                 self.bus_cycle += 1;
                 self.cpu.irq_input = bus.hlwd.irq.arm_irq_output;
+
+                let shutdown_requested = bus.hlwd.shutdown_requested;
+                let reset_requested = bus.hlwd.reset_requested;
+                if reset_requested {
+                    bus.hlwd.reset_requested = false;
+                    // A system reset also drops Broadway back into reset.
+                    bus.hlwd.ppc_on = false;
+                }
+                (shutdown_requested, reset_requested)
+            };
+
+            if shutdown_requested {
+                info!(target: "Other", "Guest requested shutdown via GPIO SHUTDOWN pin, shutting down emulator");
+                break;
+            }
+
+            if reset_requested {
+                info!(target: "Other", "Guest requested system reset via HW_RESETS[RSTBINB/CRSTB], restarting ARM core");
+                self.cpu = Cpu::new(self.bus.clone());
+                self.boot_status = BootStatus::Boot0;
+                continue;
             }
             // if self.cpu_cycle % 100000000 == 0 {
             //     let diff = Instant::now();

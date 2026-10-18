@@ -46,10 +46,19 @@ impl GpioInterface {
 }
 
 impl GpioInterface {
-    pub fn handle_output(&mut self, val: u32) -> anyhow::Result<()> {
+    pub fn handle_output(&mut self, val: u32) -> anyhow::Result<bool> {
         let diff = self.arm.output ^ val;
+        let mut shutdown_requested = false;
         if (diff & 0x0000_1c00) != 0 {
             self.handle_seeprom(val)?;
+        }
+        if (diff & 0x0000_0002) != 0 {
+            if (val & 0x0000_0002) != 0 {
+                info!(target: "Other", "GPIO SHUTDOWN pin asserted");
+                shutdown_requested = true;
+            } else {
+                info!(target: "Other", "GPIO SHUTDOWN pin de-asserted");
+            }
         }
         if (diff & 0x00ff_0000) != 0 {
             log::info!(target: "DEBUG_PORT", "[{:02x}]", (val & 0x00ff_0000) >> 16);
@@ -92,12 +101,12 @@ impl GpioInterface {
                 info!(target: "Other", "GPIO AVE Data: 0");
             }
         }
-        if (diff & 0x00ff_dd3c) == 0 {
+        if (diff & 0x00ff_dd3e) == 0 {
             bail!("Unhandled GPIO output arm.output={:08x} val={val:08x} diff={diff:08x}", self.arm.output);
         }
         // Commit after all handlers have inspected the previous output state.
         self.arm.output = val;
-        Ok(())
+        Ok(shutdown_requested)
     }
 }
 

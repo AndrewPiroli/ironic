@@ -233,6 +233,9 @@ pub struct Hollywood {
 
     pub usb_frc_rst: u32,
     pub ppc_on: bool,
+
+    pub shutdown_requested: bool,
+    pub reset_requested: bool,
 }
 impl Hollywood {
     pub fn new(otp: &Path, seeprom: &Path, dvd: Option<&Path>) -> anyhow::Result<Self> {
@@ -273,6 +276,8 @@ impl Hollywood {
             io_str_ctrl0: 0,
             io_str_ctrl1: 0,
             ppc_on: false,
+            shutdown_requested: false,
+            reset_requested: false,
         })
     }
 
@@ -497,6 +502,16 @@ impl MmioDevice for Hollywood {
                     bail!("Trying to clear HW_RESETS[RSTB_DSKPLL] whilst HW_CLOCKS[FX] is unset, which would crash the system");
                 }
 
+                // System reset
+                if (diff & 0x0000_0003) != 0 {
+                    let rstbinb_cleared = (self.resets & 0x0000_0001) != 0 && (val & 0x0000_0001) == 0;
+                    let crstb_cleared = (self.resets & 0x0000_0002) != 0 && (val & 0x0000_0002) == 0;
+                    if rstbinb_cleared || crstb_cleared {
+                        info!(target: "HLWD", "HW_RESETS[RSTBINB/CRSTB] cleared, guest requested a system reset");
+                        self.reset_requested = true;
+                    }
+                }
+
                 self.resets = val;
             },
             0x1b0 => self.pll.sys = val,
@@ -580,7 +595,11 @@ impl Bus {
 
         if self.hlwd.task.is_some() {
             match self.hlwd.task.unwrap() {
-                HlwdTask::GpioOutput(val) => self.hlwd.gpio.handle_output(val)?,
+                HlwdTask::GpioOutput(val) => {
+                    if self.hlwd.gpio.handle_output(val)? {
+                        self.hlwd.shutdown_requested = true;
+                    }
+                },
             }
             self.hlwd.task = None;
         }
