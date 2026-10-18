@@ -537,6 +537,17 @@ impl Bus {
             self.hlwd.irq.assert(irq::HollywoodIrq::ArmIpc);
         }
 
+        self.sd0.sync_interrupt(&mut self.hlwd.irq);
+        self.sd1.sync_interrupt(&mut self.hlwd.irq);
+        self.handle_task_di_irq_sync();
+        self.handle_task_si_irq_sync();
+        let exi_pending = self.hlwd.exi.channels.iter().any(|ch| {
+            let csr = ch.csr;
+            (csr & 0x3 == 0x3) || (csr & 0xc == 0xc) || (csr & 0xc00 == 0xc00)
+        });
+        self.hlwd.pi.set_level(compat::pi::FlipperIrq::Exi, exi_pending);
+        self.hlwd.irq.set_level(irq::HollywoodIrq::Exi, exi_pending);
+
         // Cascade Hollywood PPC IRQ output into Flipper PI as bit 14
         self.hlwd.pi.set_level(
             compat::pi::FlipperIrq::HollywoodIrqs,

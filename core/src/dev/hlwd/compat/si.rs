@@ -128,6 +128,8 @@ impl MmioDevice for SerialInterface {
 
 impl Bus {
     pub fn handle_task_si_irq_sync(&mut self) {
-        self.hlwd.pi.set_level(FlipperIrq::Si, self.hlwd.si.irq_pending());
+        let pending = self.hlwd.si.irq_pending();
+        self.hlwd.pi.set_level(FlipperIrq::Si, pending);
+        self.hlwd.irq.set_level(crate::dev::hlwd::irq::HollywoodIrq::Si, pending);
     }
 }

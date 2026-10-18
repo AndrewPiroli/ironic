@@ -29,8 +29,12 @@ pub enum HollywoodIrq {
     PpcGpio = 0x0000_0400,
     ArmGpio = 0x0000_0800,
 
+    SysReset = 0x0000_8000,
+
     RstBtn  = 0x0002_0000,
     Di      = 0x0004_0000,
+    Si      = 0x0008_0000,
+    Exi     = 0x0010_0000,
 
     PpcIpc  = 0x4000_0000,
     ArmIpc  = 0x8000_0000,
@@ -74,6 +78,8 @@ impl IrqBits {
 
 #[derive(Debug, Default, Clone)]
 pub struct IrqInterface {
+    /// Active device inputs; status remains latched after an input falls
+    input_levels: u32,
     /// Output IRQ line to the ARM side; set true when any IRQ is asserted
     pub arm_irq_output: bool,
     /// Output IRQ line to the PPC side; set true when any IRQ is asserted.
@@ -132,6 +138,9 @@ impl IrqInterface {
             _ => { bail!("Unhandled write {:08x} on HLWD IRQ interface {:02x}", 
                 val, off); },
         }
+        // IRQ controller acknowledge cannot suppress a source that is still asserted
+        self.ppc_irq_status.0 |= self.input_levels;
+        self.arm_irq_status.0 |= self.input_levels;
         self.update_irq_lines();
         Ok(())
     }
@@ -156,10 +165,19 @@ impl IrqInterface {
             (self.ppc_irq_status.0 & irq as u32) == 0
     }
 
-    /// Assert a Hollywood IRQ.
+    pub fn set_level(&mut self, irq: HollywoodIrq, asserted: bool) {
+        if asserted {
+            self.input_levels |= irq as u32;
+            self.assert(irq);
+        } else {
+            self.input_levels &= !(irq as u32);
+        }
+    }
+
+    /// Assert a Hollywood IRQ, latching status even while masked
     pub fn assert(&mut self, irq: HollywoodIrq) {
-        if self.arm_irq_enable.is_set(irq) { self.arm_irq_status.set(irq); }
-        if self.ppc_irq_enable.is_set(irq) { self.ppc_irq_status.set(irq); }
+        self.arm_irq_status.set(irq);
+        self.ppc_irq_status.set(irq);
         self.update_irq_lines();
     }
 }

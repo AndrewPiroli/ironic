@@ -183,8 +183,6 @@ impl EXIChannel {
     }
 
     /// Assert the transfer-complete interrupt status bit
-    /// TODO: Actual delivery of EXI interrupts to Broadway not implemented
-    /// this seems to be ok since software polls CSR manually (why?) and doesn't rely on interrupts for immediate transfers
     fn set_transfer_complete(&mut self) {
         self.csr |= 0x0000_0008;
         self.update_state();

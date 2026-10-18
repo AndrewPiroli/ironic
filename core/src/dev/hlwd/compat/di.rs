@@ -278,14 +278,17 @@ impl Bus {
         di.dicr &= !0x0000_0001; // TSTART self-clears on completion
         di.disr |= if error { DISR_DEINT } else { DISR_TCINT };
 
-        self.hlwd.pi.set_level(FlipperIrq::Di, self.hlwd.di.irq_pending());
+        self.handle_task_di_irq_sync();
         Ok(())
     }
 
     /// The guest wrote DISR (status W1C and/or mask bits) - re-derive
     /// whether DI's PI line should still be asserted.
     pub fn handle_task_di_irq_sync(&mut self) {
-        self.hlwd.pi.set_level(FlipperIrq::Di, self.hlwd.di.irq_pending());
+        let pending = self.hlwd.di.irq_pending();
+        // It always (at least as far as I can tell there's no toggle?) asserts both IRQs
+        self.hlwd.pi.set_level(FlipperIrq::Di, pending);
+        self.hlwd.irq.set_level(crate::dev::hlwd::irq::HollywoodIrq::Di, pending);
     }
 }
 

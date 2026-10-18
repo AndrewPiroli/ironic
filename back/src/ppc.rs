@@ -365,10 +365,8 @@ impl PpcBackend {
     }
 
     fn take_irq_flag(&self) -> u8 {
-        let mut bus = self.bus.write();
-        let flag = bus.hlwd.pi.irq_latch || bus.hlwd.pi.irq_output;
-        bus.hlwd.pi.irq_latch = false;
-        flag as u8
+        let bus = self.bus.read();
+        bus.hlwd.pi.irq_output as u8
     }
 
     /// Block until we receive some command message from a client.

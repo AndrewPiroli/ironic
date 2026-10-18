@@ -68,10 +68,11 @@ impl IrqBits {
 const PI_CHIPID_FLIPPER_REVC: u32 = 0x2465_00b1;
 
 /// Legacy Processor Interface
-/// TODO: need functionality for reset somehow
-/// TODO: when the GX FIFO is implemented, those registers would need to be connected to it
+/// SYSRSTB requests a system reset through Hollywood IRQ 15
 #[derive(Default, Debug, Clone)]
 pub struct ProcessorInterface {
+    /// Currently asserted device inputs, independent of INTMR.
+    input_levels: u32,
     pub intsr: IrqBits,
     pub intmr: IrqBits,
     pub fifo_base_start: u32,
@@ -84,15 +85,8 @@ pub struct ProcessorInterface {
     pub unk_28: u32,
     pub unk_2c: u32,
 
-    /// Set when assert() fires a new interrupt; cleared after the IPC
-    /// server reads it for the piggybacked IRQ byte.  This is a latch,
-    /// not a level — every unmasked assert() produces a new interrupt
-    /// regardless of whether INTSR was already set.
-    pub irq_latch: bool,
-
     /// At least one unmasked IRQ is pending (INTSR & INTMR != 0).
-    /// This is the steady-state level for the output line, but the
-    /// latch above is what actually triggers new interrupts.
+    /// This is the steady-state level for the output line.
     pub irq_output: bool,
 
     /// To avoid needing to poll for it in the LLE
@@ -100,28 +94,12 @@ pub struct ProcessorInterface {
 }
 
 impl ProcessorInterface {
-    /// Assert a Flipper IRQ.  Always fires a new interrupt to Broadway
-    /// as long as the IRQ is unmasked in INTMR — even if the INTSR bit
-    /// is already set (i.e. not yet acknowledged by software).
-    pub fn assert(&mut self, irq: FlipperIrq) {
-        if self.intmr.is_set(irq) {
-            info!(target:"PI", "Asserting PI IRQ {:08x}", irq as u32);
-            self.intsr.set(irq);
-            self.irq_latch = true;
-            self.update_irq_lines();
-        }
-    }
-
     pub fn set_level(&mut self, irq: FlipperIrq, asserted: bool) {
         if asserted {
-            if self.intmr.is_set(irq) {
-                let was_set = self.intsr.is_set(irq);
-                self.intsr.set(irq);
-                if !was_set {
-                    self.irq_latch = true;
-                }
-            }
+            self.input_levels |= irq as u32;
+            self.intsr.set(irq);
         } else {
+            self.input_levels &= !(irq as u32);
             self.intsr.unset(irq);
         }
         self.update_irq_lines();
@@ -152,7 +130,7 @@ impl MmioDevice for ProcessorInterface {
             0x18 => self.unk_18,
             0x1c => self.unk_1c,
             0x20 => self.unk_20,
-            0x24 => self.reset,
+            0x24 => self.reset & !1,
             0x28 => self.unk_28,
             0x2c => PI_CHIPID_FLIPPER_REVC,
             _ => { bail!("PI read from undefined offset {off:x}"); },
@@ -163,7 +141,7 @@ impl MmioDevice for ProcessorInterface {
         match off {
             0x00 => {
                 debug!(target: "PI", "status bits {:08x} cleared", val);
-                self.intsr.0 &= !val;
+                self.intsr.0 = (self.intsr.0 & !val) | self.input_levels;
             },
             0x04 => {
                 info!(target: "PI", "INTMR={val:08x}");
@@ -175,7 +153,13 @@ impl MmioDevice for ProcessorInterface {
             0x18 => self.unk_18 = val,
             0x1c => self.unk_1c = val,
             0x20 => self.unk_20 = val,
-            0x24 => self.reset = val,
+            0x24 => {
+                // SYSRSTB always reads zero; every write with it clear requests reset
+                self.reset = val & !1;
+                if val & 1 == 0 {
+                    return Ok(Some(BusTask::SysReset));
+                }
+            },
             0x28 => self.unk_28 = val,
             0x2c => self.unk_2c = val,
             _ => { bail!("PI write {val:08x} to undefined offset {off:x}"); },

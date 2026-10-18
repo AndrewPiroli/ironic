@@ -3,6 +3,7 @@ use anyhow::bail;
 use log::{error, warn};
 
 use crate::bus::*;
+use crate::bus::irq::*;
 use crate::bus::prim::*;
 use crate::bus::task::*;
 
@@ -238,6 +239,7 @@ impl Bus {
                 let task = self.tasks.remove(idx);
                 let access = task.access;
                 match task.kind {
+                    BusTask::SysReset => self.hlwd.irq.assert(HollywoodIrq::SysReset),
                     BusTask::Nand(x) => self.handle_task_nand(x)?,
                     BusTask::Aes(x) => self.handle_task_aes(x)?,
                     BusTask::Sha(x) => self.handle_task_sha(x)?,
