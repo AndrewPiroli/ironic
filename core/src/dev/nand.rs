@@ -364,7 +364,7 @@ impl Bus {
         // that we need to change
         {
             // NOTE: Skyeye *always* asserts an IRQ?
-            self.hlwd.irq.assert(HollywoodIrq::Nand);
+            self.hlwd.irq.assert(HollywoodIrq::Nand, &mut self.hlwd.pi);
 
             // Assert an IRQ if requested in the command
             //if cmd.irq { 

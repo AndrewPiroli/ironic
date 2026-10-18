@@ -729,12 +729,12 @@ impl Bus {
         match task {
             SDHCTask::RaiseInt => {
                 debug!(target: log, "Raising SDHC interrupt.");
-                self.hlwd.irq.assert(irq);
+                self.hlwd.irq.assert(irq, &mut self.hlwd.pi);
             },
             SDHCTask::SendBufferReady(dir) => {
                 let assert_irq = self.sdhc(slot).buffer_ready(dir);
                 self.sdhc_schedule(slot, SDHCTask::IOPoll);
-                if assert_irq { self.hlwd.irq.assert(irq); }
+                if assert_irq { self.hlwd.irq.assert(irq, &mut self.hlwd.pi); }
             },
             SDHCTask::DoDma(dir) => { // carefulling in progress
                 let sysaddr = self.sdhc(slot).raw_read(SDRegisters::SystemAddress.base_offset());
@@ -769,14 +769,14 @@ impl Bus {
                 self.sdhc(slot).setreg(SDRegisters::SystemAddress, current_addr);
                 if send_tx_complete { // TX Complete has higher priority than DMA complete. Never send both!
                     if self.sdhc(slot).tx_complete() {
-                        self.hlwd.irq.assert(irq);
+                        self.hlwd.irq.assert(irq, &mut self.hlwd.pi);
                     }
                 }
                 else if send_dma_int {
                     // Paused at a DMA buffer boundary; the driver resumes us by
                     // writing the next System Address.
                     if self.sdhc(slot).dma_int() {
-                        self.hlwd.irq.assert(irq);
+                        self.hlwd.irq.assert(irq, &mut self.hlwd.pi);
                     }
                 }
                 else {
@@ -801,7 +801,7 @@ impl Bus {
                     self.sdhc_schedule(slot, SDHCTask::SendBufferReady(dir));
                 }
                 else if self.sdhc(slot).tx_complete() {
-                    self.hlwd.irq.assert(irq);
+                    self.hlwd.irq.assert(irq, &mut self.hlwd.pi);
                 }
             },
         }

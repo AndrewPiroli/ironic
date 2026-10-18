@@ -2,6 +2,8 @@ use anyhow::bail;
 use log::{debug, error};
 use std::sync::Arc;
 
+use super::compat::pi::{ProcessorInterface, FlipperIrq};
+
 #[derive(Clone)]
 pub struct IrqCallback(pub Arc<dyn Fn(bool) + Send + Sync>);
 impl std::fmt::Debug for IrqCallback {
@@ -106,7 +108,7 @@ impl IrqInterface {
         })
     }
 
-    pub fn write_handler(&mut self, off: usize, val: u32) ->anyhow:: Result<()> {
+    pub fn write_handler(&mut self, off: usize, val: u32, pi: &mut ProcessorInterface) ->anyhow:: Result<()> {
         match off {
             0x00 => {
                 debug!(target: "IRQ", "PPC status bits {:08x} cleared", val);
@@ -141,16 +143,18 @@ impl IrqInterface {
         // IRQ controller acknowledge cannot suppress a source that is still asserted
         self.ppc_irq_status.0 |= self.input_levels;
         self.arm_irq_status.0 |= self.input_levels;
-        self.update_irq_lines();
+        self.update_irq_lines(pi);
         Ok(())
     }
 }
 
 impl IrqInterface {
-    /// Update the state of the output IRQ signal to both CPUs.
-    pub fn update_irq_lines(&mut self) {
+    /// Update the state of the output IRQ signal to both CPUs, and cascade
+    /// the PPC-side output into Flipper PI (bit 14) immediately.
+    pub fn update_irq_lines(&mut self, pi: &mut ProcessorInterface) {
         self.arm_irq_output = (self.arm_irq_status.0 & self.arm_irq_enable.0) != 0;
         self.ppc_irq_output = (self.ppc_irq_status.0 & self.ppc_irq_enable.0) != 0;
+        pi.set_level(FlipperIrq::HollywoodIrqs, self.ppc_irq_output);
     }
 
     /// Returns true if the given IRQ is asserted on the ARM-side.
@@ -165,20 +169,20 @@ impl IrqInterface {
             (self.ppc_irq_status.0 & irq as u32) == 0
     }
 
-    pub fn set_level(&mut self, irq: HollywoodIrq, asserted: bool) {
+    pub fn set_level(&mut self, irq: HollywoodIrq, asserted: bool, pi: &mut ProcessorInterface) {
         if asserted {
             self.input_levels |= irq as u32;
-            self.assert(irq);
+            self.assert(irq, pi);
         } else {
             self.input_levels &= !(irq as u32);
         }
     }
 
     /// Assert a Hollywood IRQ, latching status even while masked
-    pub fn assert(&mut self, irq: HollywoodIrq) {
+    pub fn assert(&mut self, irq: HollywoodIrq, pi: &mut ProcessorInterface) {
         self.arm_irq_status.set(irq);
         self.ppc_irq_status.set(irq);
-        self.update_irq_lines();
+        self.update_irq_lines(pi);
     }
 }
 

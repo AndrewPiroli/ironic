@@ -288,7 +288,7 @@ impl Bus {
         let pending = self.hlwd.di.irq_pending();
         // It always (at least as far as I can tell there's no toggle?) asserts both IRQs
         self.hlwd.pi.set_level(FlipperIrq::Di, pending);
-        self.hlwd.irq.set_level(crate::dev::hlwd::irq::HollywoodIrq::Di, pending);
+        self.hlwd.irq.set_level(crate::dev::hlwd::irq::HollywoodIrq::Di, pending, &mut self.hlwd.pi);
     }
 }
 

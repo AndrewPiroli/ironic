@@ -130,6 +130,6 @@ impl Bus {
     pub fn handle_task_si_irq_sync(&mut self) {
         let pending = self.hlwd.si.irq_pending();
         self.hlwd.pi.set_level(FlipperIrq::Si, pending);
-        self.hlwd.irq.set_level(crate::dev::hlwd::irq::HollywoodIrq::Si, pending);
+        self.hlwd.irq.set_level(crate::dev::hlwd::irq::HollywoodIrq::Si, pending, &mut self.hlwd.pi);
     }
 }

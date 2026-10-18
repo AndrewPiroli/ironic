@@ -187,7 +187,7 @@ impl Bus {
         self.aes.ctrl &= 0x7fff_ffff;
 
         if cmd.irq { 
-            self.hlwd.irq.assert(HollywoodIrq::Aes);
+            self.hlwd.irq.assert(HollywoodIrq::Aes, &mut self.hlwd.pi);
         }
         Ok(())
     }

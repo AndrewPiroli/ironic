@@ -276,7 +276,8 @@ impl PpcEmu {
                     bus.hlwd.ipc.state.ppc_ack = false;
                     debug!(target: "PPCLLE", "got ACK");
                     bus.hlwd.irq.ppc_irq_status.unset(HollywoodIrq::PpcIpc);
-                    bus.hlwd.irq.update_irq_lines();
+                    let hlwd = &mut bus.hlwd;
+                    hlwd.irq.update_irq_lines(&mut hlwd.pi);
                     break;
                 }
                 if bus.hlwd.ipc.state.ppc_req {
@@ -285,7 +286,8 @@ impl PpcEmu {
                     bus.hlwd.ipc.state.ppc_req = false;
                     bus.hlwd.ipc.state.arm_ack = true;
                     bus.hlwd.irq.ppc_irq_status.unset(HollywoodIrq::PpcIpc);
-                    bus.hlwd.irq.update_irq_lines();
+                    let hlwd = &mut bus.hlwd;
+                    hlwd.irq.update_irq_lines(&mut hlwd.pi);
                     continue;
                 }
 

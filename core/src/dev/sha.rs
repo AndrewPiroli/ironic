@@ -129,7 +129,7 @@ impl Bus {
         self.sha.ctrl &= 0x7fff_ffff;
 
         if cmd.irq { 
-            self.hlwd.irq.assert(HollywoodIrq::Sha);
+            self.hlwd.irq.assert(HollywoodIrq::Sha, &mut self.hlwd.pi);
         }
         Ok(())
     }

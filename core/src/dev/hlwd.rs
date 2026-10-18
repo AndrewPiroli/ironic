@@ -383,7 +383,7 @@ impl MmioDevice for Hollywood {
             0x020 => self.unk_20 = val,
             0x024 => self.vi.visolid = val,
             0x028 => self.unk_28 = val,
-            0x030..=0x05c => self.irq.write_handler(off - 0x30, val)?,
+            0x030..=0x05c => self.irq.write_handler(off - 0x30, val, &mut self.pi)?,
             0x060 => {
                 info!(target: "HLWD", "SRNPROT={val:08x}");
                 let diff = self.busctrl.srnprot ^ val;
@@ -528,17 +528,17 @@ impl Bus {
         // Potentially assert an IRQ
         let timer_irq = self.hlwd.timer.step(cpu_cycle);
         if timer_irq {
-            self.hlwd.irq.assert(irq::HollywoodIrq::Timer);
+            self.hlwd.irq.assert(irq::HollywoodIrq::Timer, &mut self.hlwd.pi);
         }
         if self.hlwd.ipc.assert_ppc_irq() {
-            self.hlwd.irq.assert(irq::HollywoodIrq::PpcIpc);
+            self.hlwd.irq.assert(irq::HollywoodIrq::PpcIpc, &mut self.hlwd.pi);
         }
         if self.hlwd.ipc.assert_arm_irq() {
-            self.hlwd.irq.assert(irq::HollywoodIrq::ArmIpc);
+            self.hlwd.irq.assert(irq::HollywoodIrq::ArmIpc, &mut self.hlwd.pi);
         }
 
-        self.sd0.sync_interrupt(&mut self.hlwd.irq);
-        self.sd1.sync_interrupt(&mut self.hlwd.irq);
+        //self.sd0.sync_interrupt(&mut self.hlwd.irq, &mut self.hlwd.pi);
+        //self.sd1.sync_interrupt(&mut self.hlwd.irq, &mut self.hlwd.pi);
         self.handle_task_di_irq_sync();
         self.handle_task_si_irq_sync();
         let exi_pending = self.hlwd.exi.channels.iter().any(|ch| {
@@ -546,13 +546,7 @@ impl Bus {
             (csr & 0x3 == 0x3) || (csr & 0xc == 0xc) || (csr & 0xc00 == 0xc00)
         });
         self.hlwd.pi.set_level(compat::pi::FlipperIrq::Exi, exi_pending);
-        self.hlwd.irq.set_level(irq::HollywoodIrq::Exi, exi_pending);
-
-        // Cascade Hollywood PPC IRQ output into Flipper PI as bit 14
-        self.hlwd.pi.set_level(
-            compat::pi::FlipperIrq::HollywoodIrqs,
-            self.hlwd.irq.ppc_irq_output,
-        );
+        self.hlwd.irq.set_level(irq::HollywoodIrq::Exi, exi_pending, &mut self.hlwd.pi);
 
         // Handle VI IRQs from the Display Interrupt registers
         self.hlwd.pi.set_level(
