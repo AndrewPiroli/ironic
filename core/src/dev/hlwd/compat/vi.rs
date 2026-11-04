@@ -564,12 +564,12 @@ impl Bus {
     }
 
     pub fn dump_xfb(&self) -> Box<[u8]> {
-        self.hlwd.vi.dump_xfb(&self.mem1.data)
+        self.hlwd.vi.dump_xfb(&self.mem1.data, &self.mem2.data)
     }
 }
 
 impl VideoInterface {
-    fn dump_xfb(&self, mem1: &[u8]) -> Box<[u8]> {
+    fn dump_xfb(&self, mem1: &[u8], mem2: &[u8]) -> Box<[u8]> {
         use bmp::{Image, Pixel, px};
         // FBA is a byte address unless POB selects 32-byte units. XOF and
         // other control bits are not part of the address.
@@ -606,21 +606,30 @@ impl VideoInterface {
         // the distance between adjacent output rows. Check each field's last
         // visible row, without requiring padding after it.
         let len = (field_height - 1) * stride * 2 + width * 2;
-        for &addr in &fields[..field_count] {
-            if addr.checked_add(len).is_none_or(|end| end > mem1.len()) {
+        let mut field_data = [&[][..]; 2];
+        for (field, &addr) in fields[..field_count].iter().enumerate() {
+            let (memory, offset) = match addr {
+                0x0000_0000..=0x017f_ffff => (mem1, addr),
+                0x1000_0000..=0x13ff_ffff => (mem2, addr - 0x1000_0000),
+                _ => (&[][..], 0),
+            };
+            let data = offset.checked_add(len).and_then(|end| memory.get(offset..end));
+            let Some(data) = data else {
                 log::error!(target: "VI",
                     "XFB dump: {width}x{height} (field stride {stride}) @ {addr:08x} runs out of bounds",
                 );
                 return Box::default();
-            }
+            };
+            field_data[field] = data;
         }
 
         let mut img = Image::new(width as u32, height as u32);
         for row in 0..height {
-            let row_base = fields[row % field_count] + (row / field_count) * stride * 2;
+            let data = field_data[row % field_count];
+            let row_base = (row / field_count) * stride * 2;
             for packed in 0..(width / 2) {
                 let off = row_base + packed * 4;
-                let (y1, cb, y2, cr) = (mem1[off], mem1[off + 1], mem1[off + 2], mem1[off + 3]);
+                let (y1, cb, y2, cr) = (data[off], data[off + 1], data[off + 2], data[off + 3]);
                 let (r, g, b) = ycbcr_to_rgb(y1, cb, cr);
                 img.set_pixel((packed * 2) as u32, row as u32, px!(r, g, b));
                 let (r, g, b) = ycbcr_to_rgb(y2, cb, cr);
