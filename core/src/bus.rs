@@ -5,9 +5,11 @@ pub mod mmio;
 pub mod task;
 use std::env::current_dir;
 use std::path::Path;
-use std::sync::atomic::AtomicU32;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize};
 use std::sync::OnceLock;
 use log::error;
+use parking_lot::RwLock;
 
 use crate::bus::task::*;
 
@@ -49,8 +51,8 @@ pub struct Bus {
     pub mrom: Boot0,
     pub sram0: BigEndianMemory,
     pub sram1: BigEndianMemory,
-    pub mem1: BigEndianMemory,
-    pub mem2: BigEndianMemory,
+    pub mem1: Arc<RwLock<BigEndianMemory>>,
+    pub mem2: Arc<RwLock<BigEndianMemory>>,
 
     // System devices
     pub hlwd: Hollywood,
@@ -70,7 +72,7 @@ pub struct Bus {
 
     /// Queue for pending work on I/O devices.
     pub tasks: Vec<Task>,
-    pub cycle: usize,
+    pub cycle: Arc<AtomicUsize>,
 }
 impl Bus {
     pub fn new(boot0: &Path, nand: &Path, otp: &Path, seeprom: &Path, sd: Option<&Path>, dvd: Option<&Path>) -> anyhow::Result<Self> {
@@ -79,8 +81,8 @@ impl Bus {
             mrom: Boot0::new(boot0),
             sram0: BigEndianMemory::new(0x0001_0000),
             sram1: BigEndianMemory::new(0x0001_0000),
-            mem1: BigEndianMemory::new(0x0180_0000),
-            mem2: BigEndianMemory::new(0x0400_0000),
+            mem1: Arc::new(RwLock::new(BigEndianMemory::new(0x0180_0000))),
+            mem2: Arc::new(RwLock::new(BigEndianMemory::new(0x0400_0000))),
 
             hlwd: Hollywood::new(otp, seeprom, dvd)?,
             nand: NandInterface::new(nand)?,
@@ -95,7 +97,7 @@ impl Bus {
             rom_disabled: false,
             mirror_enabled: false,
             tasks: Vec::new(),
-            cycle: 0,
+            cycle: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -127,12 +129,12 @@ impl Bus {
         let mut mem1_dir = dir.clone();
         mem1_dir.push("mem1");
         mem1_dir.set_extension(suffix);
-        self.mem1.dump(&mem1_dir)?;
+        self.mem1.read().dump(&mem1_dir)?;
 
         let mut mem2_dir = dir.clone();
         mem2_dir.push("mem2");
         mem2_dir.set_extension(suffix);
-        self.mem2.dump(&mem2_dir)?;
+        self.mem2.read().dump(&mem2_dir)?;
         Ok(dir)
     }
 }

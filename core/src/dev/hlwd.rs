@@ -605,5 +605,28 @@ impl Bus {
         }
         Ok(())
     }
+
+    /// FIXME: somewhat wasteful to check these things twice, but does save time on the bus lock
+    /// when all are false
+    pub fn step_would_mutate(&self, cpu_cycle: usize) -> bool {
+        let timer_due = cpu_cycle.wrapping_sub(self.hlwd.timer.cpu_cycle_prev) >= TimerInterface::CPU_CLK_DIV;
+        let exi_pending = self.hlwd.exi.channels.iter().any(|ch| {
+            let csr = ch.csr;
+            (csr & 0x3 == 0x3) || (csr & 0xc == 0xc) || (csr & 0xc00 == 0xc00)
+        });
+        timer_due
+        || self.hlwd.ipc.assert_ppc_irq()
+        || self.hlwd.ipc.assert_arm_irq()
+        || self.hlwd.di.irq_pending()
+        || self.hlwd.si.irq_pending()
+        || exi_pending
+        || self.hlwd.vi.irq_pending()
+        || self.hlwd.gx.pe.finish_pending()
+        || self.hlwd.gx.cp.irq_pending()
+        || self.hlwd.dsp.irq_pending()
+        || self.hlwd.ai.irq_pending()
+        || self.hlwd.reset_requested
+        || self.hlwd.task.is_some()
+    }
 }
 

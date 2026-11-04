@@ -1,6 +1,7 @@
 
 use anyhow::bail;
 use log::{error, warn};
+use std::sync::atomic::Ordering;
 
 use crate::bus::*;
 use crate::bus::irq::*;
@@ -217,7 +218,8 @@ impl Bus {
             // If the device returned some task, schedule it
             Ok(task) => {
                 if let Some(t) = task {
-                    self.tasks.push(Task { kind: t, target_cycle: self.cycle, access }); // All types get scheduled on this cycle
+                    // All types get scheduled on this cycle
+                    self.tasks.push(Task { kind: t, target_cycle: self.cycle.load(Ordering::Relaxed), access });
                     Ok(())
                 }
                 else {Ok(())}
@@ -230,20 +232,26 @@ impl Bus {
 
 impl Bus {
     /// Emulate a slice of work on the system bus.
+    /// Does not advance `self.cycle`.
     pub fn step(&mut self, cpu_cycle: usize) -> anyhow::Result<()> {
         self.handle_step_hlwd(cpu_cycle)?;
         if !self.tasks.is_empty() {
             self.drain_tasks()?;
         }
-        self.cycle += 1;
         Ok(())
+    }
+
+    /// Whether `step()` would actually need to mutate anything right now.
+    pub fn step_needs_write(&self, cpu_cycle: usize) -> bool {
+        self.step_would_mutate(cpu_cycle) || !self.tasks.is_empty()
     }
 
     /// Dispatch all of the pending tasks on the Bus.
     fn drain_tasks(&mut self) -> anyhow::Result<()> {
         let mut idx = 0;
+        let cycle = self.cycle.load(Ordering::Relaxed);
         while idx != self.tasks.len() {
-            if self.tasks[idx].target_cycle <= self.cycle {
+            if self.tasks[idx].target_cycle <= cycle {
                 let task = self.tasks.remove(idx);
                 let access = task.access;
                 match task.kind {
