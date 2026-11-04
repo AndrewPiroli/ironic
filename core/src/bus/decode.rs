@@ -51,10 +51,26 @@ decl_io_handle!(EXI_HANDLE, Exi,    0x0000_03ff);
 decl_io_handle!(AI_HANDLE, Ai,      0x0000_001f);
 decl_io_handle!(PI_FIFO_HANDLE, PiFifo, 0x0000_7fff);
 
+pub fn mem1_oob(off: usize, len: usize) -> bool {
+    off.saturating_add(len) > crate::dev::MEM1_SIZE as usize
+}
+
+pub fn decode_ram_addr(addr: u32) -> Option<DeviceHandle> {
+    let hi_bits = (addr & 0xffff_0000) >> 16;
+    match hi_bits {
+        0x0000..=0x01ff => Some(MEM1_HANDLE),
+        0x1000..=0x13ff => Some(MEM2_HANDLE),
+        _ => None,
+    }
+}
 
 impl Bus {
     /// Decode a physical address into some handle for a particlar device.
     pub fn decode_phys_addr(&self, addr: u32) -> Option<DeviceHandle> {
+        if let Some(handle) = decode_ram_addr(addr) {
+            return Some(handle);
+        }
+
         let hi_bits = (addr & 0xffff_0000) >> 16;
         match hi_bits {
             0x0d40 |
@@ -77,14 +93,6 @@ impl Bus {
 
             0x0c00 | 0x0d00 |
             0x0d80 | 0x0d8b => self.resolve_hlwd(addr),
-
-            // MEM1 is 24MiB, but some software (e.g. the GC IPL for MIOS) relies on OOB accesses
-            // working.  Such software is objectively broken, but on real hardware it does
-            // technically work, so for compatibility, permit it here.  Data written never actually
-            // goes anywhere, and reads return garbage.
-            0x0000..=0x01ff => Some(MEM1_HANDLE),
-            0x1000..=0x13ff => Some(MEM2_HANDLE),
-
             _ => None,
         }
     }

@@ -4,8 +4,10 @@
 #![allow(non_snake_case)]
 #![allow(dead_code)]
 use ironic_core::bus::Bus;
-use ironic_core::bus::prim::Requester;
+use ironic_core::bus::prim::{Device, MemDevice, Requester};
+use ironic_core::bus::decode::{decode_ram_addr, mem1_oob};
 use ironic_core::dev::hlwd::irq::*;
+use ironic_core::mem::BigEndianMemory;
 use std::sync::Arc;
 use parking_lot::RwLock;
 use std::thread;
@@ -20,6 +22,10 @@ pub(crate) mod bindings {
 
 #[thread_local]
 static mut LIBPPCEMU_BUS: *mut RwLock<Bus> = core::ptr::dangling_mut();
+#[thread_local]
+static mut LIBPPCEMU_MEM1: *const RwLock<BigEndianMemory> = core::ptr::dangling();
+#[thread_local]
+static mut LIBPPCEMU_MEM2: *const RwLock<BigEndianMemory> = core::ptr::dangling();
 #[thread_local]
 static mut TLS_INIT: bool = false;
 
@@ -56,6 +62,98 @@ fn try_read_bounded(bus: &RwLock<Bus>) -> parking_lot::RwLockReadGuard<'_, Bus> 
     bus.read()
 }
 
+/// If `addr` is backed by MEM1/MEM2, handle this access directly through the memory's own lock,
+/// without waiting on the entire bus lock; we're not mutating IRQ state or anything (at least, not
+/// directly) via a memory access.
+unsafe fn try_ram_fast_path(addr: u32, len: core::ffi::c_uint, data: *mut core::ffi::c_void, is_write: bool) -> bool {
+    let Some(handle) = decode_ram_addr(addr) else { return false; };
+    let off = (addr & handle.mask) as usize;
+    let is_mem1 = matches!(handle.dev, Device::Mem(MemDevice::Mem1));
+    let mem: &RwLock<BigEndianMemory> = unsafe { match handle.dev {
+        Device::Mem(MemDevice::Mem1) => &*LIBPPCEMU_MEM1,
+        Device::Mem(MemDevice::Mem2) => &*LIBPPCEMU_MEM2,
+        _ => return false,
+    }};
+
+    unsafe { match len {
+        1 => {
+            if is_write {
+                if is_mem1 && mem1_oob(off, 1) { return true; }
+                let val = *(data as *const u8);
+                if let Err(e) = mem.write().write::<u8>(off, val) {
+                    error!(target: "PPCLLE", "write8 to {addr:08x} failed: {e}");
+                }
+            } else {
+                let val = if is_mem1 && mem1_oob(off, 1) { 0xff } else {
+                    match mem.read().read::<u8>(off) {
+                        Ok(v) => v,
+                        Err(e) => { error!(target: "PPCLLE", "read8 from {addr:08x} failed: {e}"); 0 }
+                    }
+                };
+                *(data as *mut u8) = val;
+            }
+        }
+        2 => {
+            if is_write {
+                if is_mem1 && mem1_oob(off, 2) { return true; }
+                let mut raw = [0u8; 2];
+                (data as *const u8).copy_to_nonoverlapping(raw.as_mut_ptr(), 2);
+                let val = u16::from_be_bytes(raw);
+                if let Err(e) = mem.write().write::<u16>(off, val) {
+                    error!(target: "PPCLLE", "write16 to {addr:08x} failed: {e}");
+                }
+            } else {
+                let val = if is_mem1 && mem1_oob(off, 2) { 0xffff } else {
+                    match mem.read().read::<u16>(off) {
+                        Ok(v) => v,
+                        Err(e) => { error!(target: "PPCLLE", "read16 from {addr:08x} failed: {e}"); 0 }
+                    }
+                };
+                (data as *mut u8).copy_from_nonoverlapping(val.to_be_bytes().as_ptr(), 2);
+            }
+        }
+        4 => {
+            if is_write {
+                if is_mem1 && mem1_oob(off, 4) { return true; }
+                let mut raw = [0u8; 4];
+                (data as *const u8).copy_to_nonoverlapping(raw.as_mut_ptr(), 4);
+                let val = u32::from_be_bytes(raw);
+                if let Err(e) = mem.write().write::<u32>(off, val) {
+                    error!(target: "PPCLLE", "write32 to {addr:08x} failed: {e}");
+                }
+            } else {
+                let val = if is_mem1 && mem1_oob(off, 4) { 0xffff_ffff } else {
+                    match mem.read().read::<u32>(off) {
+                        Ok(v) => v,
+                        Err(e) => { error!(target: "PPCLLE", "read32 from {addr:08x} failed: {e}"); 0 }
+                    }
+                };
+                (data as *mut u8).copy_from_nonoverlapping(val.to_be_bytes().as_ptr(), 4);
+            }
+        }
+        32 => {
+            // Cacheline fill/writeback: raw bytes, no numeric byte-swap needed.
+            if is_write {
+                if is_mem1 && mem1_oob(off, 32) { return true; }
+                let slice = core::slice::from_raw_parts(data as *const u8, 32);
+                if let Err(e) = mem.write().write_buf(off, slice) {
+                    error!(target: "PPCLLE", "cacheline writeback to {addr:08x} failed: {e}");
+                }
+            } else {
+                let slice = core::slice::from_raw_parts_mut(data as *mut u8, 32);
+                if is_mem1 && mem1_oob(off, 32) {
+                    slice.fill(0xff);
+                } else if let Err(e) = mem.read().read_buf(off, slice) {
+                    error!(target: "PPCLLE", "cacheline fill from {addr:08x} failed: {e}");
+                }
+            }
+        }
+        // Unsupported width: fall back so the slow path logs it consistently.
+        _ => return false,
+    }}
+    true
+}
+
 unsafe extern "C" fn bus_hook(
     _emu: *mut bindings::ppcemu_state,
     addr: u32,
@@ -82,6 +180,10 @@ unsafe extern "C" fn bus_hook(
 
         if !addr_in_valid_range(addr) {
             error!(target: "PPCLLE", "Unknown bus address: {addr:08x} (len={len}, write={is_write})");
+            return;
+        }
+
+        if try_ram_fast_path(addr, len, data, is_write) {
             return;
         }
 
@@ -218,6 +320,12 @@ impl PpcEmu {
         use bindings::*;
         let temp = bus.clone();
         LIBPPCEMU_BUS = Arc::into_raw(temp) as *mut RwLock<Bus>;
+        let (mem1, mem2) = {
+            let b = bus.read();
+            (b.mem1.clone(), b.mem2.clone())
+        };
+        LIBPPCEMU_MEM1 = Arc::into_raw(mem1);
+        LIBPPCEMU_MEM2 = Arc::into_raw(mem2);
         TLS_INIT = true;
         let state = ppcemu_init(ppcemu_cpu_model_PPCEMU_CPU_MODEL_BROADWAY, Some(bus_hook), 243000, 3);
 
@@ -306,6 +414,10 @@ impl Drop for PpcEmu {
             TLS_INIT = false;
             let _ = drop(Arc::from_raw(LIBPPCEMU_BUS));
             LIBPPCEMU_BUS = core::ptr::null_mut();
+            let _ = drop(Arc::from_raw(LIBPPCEMU_MEM1));
+            let _ = drop(Arc::from_raw(LIBPPCEMU_MEM2));
+            LIBPPCEMU_MEM1 = core::ptr::dangling();
+            LIBPPCEMU_MEM2 = core::ptr::dangling();
         }
     }}
 }

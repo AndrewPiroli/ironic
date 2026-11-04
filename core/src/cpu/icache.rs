@@ -173,7 +173,7 @@ impl Cpu {
         let translation = self.translate_with_bus(TLBReq::new(addr, Access::Read), &bus)?;
         let paddr = translation.paddr;
 
-        let memory = bus.fetch_memory(paddr, N);
+        let memory: Option<[u8; N]> = bus.fetch_memory(paddr, N, |b| b.try_into().unwrap());
         if !enabled || !translation.cacheable || memory.is_none() {
             let mut bytes = [0; N];
             match N {
@@ -184,7 +184,7 @@ impl Cpu {
             return Ok(bytes);
         }
 
-        let mut result: [u8; N] = memory.unwrap().try_into().unwrap();
+        let mut result: [u8; N] = memory.unwrap();
         let mut offset = 0;
         while offset < N {
             let Some(vaddr) = addr.checked_add(offset as u32) else {
