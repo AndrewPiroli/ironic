@@ -193,6 +193,42 @@ impl MmioDevice for AhbInterface {
 }
 
 
+/// Which HW_RESETS bit was pulled low to request a system reset.
+/// TODO: These probably do different things under the hood?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetLine {
+    /// HW_RESETS[RSTBINB]
+    Rstbinb,
+    /// HW_RESETS[CRSTB]
+    Crstb,
+    /// Both of the above in the same write.
+    RstbinbAndCrstb,
+}
+
+/// Who asked for a system reset, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResetSource {
+    pub requester: Requester,
+    pub line: ResetLine,
+}
+impl std::fmt::Display for ResetSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let who = match self.requester {
+            Requester::Arm => "Starlet (ARM)",
+            Requester::Ppc => "Broadway (PPC)",
+            // TODO: probably impossible?  I don't think any can write regs on real hw
+            Requester::Soc => "an SoC DMA master",
+            Requester::Debugger => "the debugger / emulator frontend",
+        };
+        let line = match self.line {
+            ResetLine::Rstbinb => "HW_RESETS[RSTBINB]",
+            ResetLine::Crstb => "HW_RESETS[CRSTB]",
+            ResetLine::RstbinbAndCrstb => "HW_RESETS[RSTBINB] and HW_RESETS[CRSTB]",
+        };
+        write!(f, "{who} clearing {line}")
+    }
+}
+
 /// Hollywood memory-mapped registers
 pub struct Hollywood {
     pub task: Option<HlwdTask>,
@@ -235,7 +271,8 @@ pub struct Hollywood {
     pub ppc_on: bool,
 
     pub shutdown_requested: bool,
-    pub reset_requested: bool,
+    /// A pending system reset request, and who made it. Consumed by the CPU loop.
+    pub reset_requested: Option<ResetSource>,
 }
 impl Hollywood {
     pub fn new(otp: &Path, seeprom: &Path, dvd: Option<&Path>) -> anyhow::Result<Self> {
@@ -277,8 +314,57 @@ impl Hollywood {
             io_str_ctrl1: 0,
             ppc_on: false,
             shutdown_requested: false,
-            reset_requested: false,
+            reset_requested: None,
         })
+    }
+
+    /// Reset every Hollywood register block back to its power-on state.
+    /// Broadway is left held in reset (`ppc_on = false`).
+    pub fn reset(&mut self) {
+        self.task = None;
+
+        self.ipc = ipc::IpcInterface::new();
+        // Same initial mailbox state the PPC backends establish at startup.
+        self.ipc.state.ppc_ctrl_write(0x36);
+        self.busctrl = BusCtrlInterface::default();
+        // `cpu_cycle_prev` tracks the CPU loop's own (non-resetting) cycle counter.
+        self.timer.timer = 0;
+        self.timer.alarm = 0;
+        self.irq = irq::IrqInterface::default();
+        self.pll = ClockInterface::default();
+        self.otp.reset();
+        self.gpio.reset();
+
+        self.vi = compat::vi::VideoInterface::default();
+        let pi_irq_callback = self.pi.pi_irq_callback.take();
+        self.pi = compat::pi::ProcessorInterface::default();
+        self.pi.pi_irq_callback = pi_irq_callback;
+        self.gx = compat::gx::GX::default();
+        self.pi_fifo = compat::pi_fifo::ProcessorInterfaceFIFO::default();
+        self.dsp = compat::dsp::DigitalSignalProcessor::new();
+        self.exi = compat::exi::EXInterface::new();
+        self.di.reset();
+        self.mi = compat::mem::MemInterface::new();
+        self.si = compat::si::SerialInterface::default();
+        self.ai = compat::ai::AudioInterface::default();
+        self.ahb = AhbInterface::default();
+        self.ddr = ddr::DdrInterface::new();
+        self.arb = ArbCfgInterface::default();
+
+        self.unk_20 = 0;
+        self.unk_28 = 0;
+        self.reset_ahb = 0x0000_ffff;
+        self.resets = 0x0000_0008;
+        self.clocks = 0;
+        self.compat = 0xffff_ffff;
+        self.spare0 = 0;
+        self.spare1 = 0;
+        self.io_str_ctrl0 = 0;
+        self.io_str_ctrl1 = 0;
+        self.usb_frc_rst = 0;
+        self.ppc_on = false;
+        self.shutdown_requested = false;
+        self.reset_requested = None;
     }
 
     fn ppc_user_can_access_acr(ahbprot: u32, off: usize) -> bool {
@@ -506,9 +592,16 @@ impl MmioDevice for Hollywood {
                 if (diff & 0x0000_0003) != 0 {
                     let rstbinb_cleared = (self.resets & 0x0000_0001) != 0 && (val & 0x0000_0001) == 0;
                     let crstb_cleared = (self.resets & 0x0000_0002) != 0 && (val & 0x0000_0002) == 0;
-                    if rstbinb_cleared || crstb_cleared {
-                        info!(target: "HLWD", "HW_RESETS[RSTBINB/CRSTB] cleared, guest requested a system reset");
-                        self.reset_requested = true;
+                    let line = match (rstbinb_cleared, crstb_cleared) {
+                        (true, true) => Some(ResetLine::RstbinbAndCrstb),
+                        (true, false) => Some(ResetLine::Rstbinb),
+                        (false, true) => Some(ResetLine::Crstb),
+                        (false, false) => None,
+                    };
+                    if let Some(line) = line {
+                        let source = ResetSource { requester: access.requester, line };
+                        info!(target: "HLWD", "System reset requested by {source}");
+                        self.reset_requested = Some(source);
                     }
                 }
 
@@ -625,7 +718,7 @@ impl Bus {
         || self.hlwd.gx.cp.irq_pending()
         || self.hlwd.dsp.irq_pending()
         || self.hlwd.ai.irq_pending()
-        || self.hlwd.reset_requested
+        || self.hlwd.reset_requested.is_some()
         || self.hlwd.task.is_some()
     }
 }

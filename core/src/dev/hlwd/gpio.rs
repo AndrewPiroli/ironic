@@ -46,6 +46,13 @@ impl GpioInterface {
 }
 
 impl GpioInterface {
+    /// Reset all pin state and the SEEPROM's state machine (but not its contents).
+    pub fn reset(&mut self) {
+        self.arm = ArmGpio::default();
+        self.ppc = PpcGpio::default();
+        self.seeprom.reset_device();
+    }
+
     pub fn handle_output(&mut self, val: u32) -> anyhow::Result<bool> {
         let diff = self.arm.output ^ val;
         let mut shutdown_requested = false;

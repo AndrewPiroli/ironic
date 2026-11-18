@@ -146,6 +146,25 @@ impl Bus {
         })
     }
 
+    /// Reset every SoC block, register, and the boot ROM/SRAM mapping state back to power-on
+    /// values.  Memory and storage is left alone.  The CPUs are the caller's responsibility, and
+    /// Broadway is left held in reset.
+    pub fn reset(&mut self) {
+        self.hlwd.reset();
+        self.nand.reset();
+        self.aes = AesInterface::new();
+        self.sha = ShaInterface::new();
+        self.ehci = EhcInterface::new();
+        self.ohci0 = OhcInterface { idx: 0, ..Default::default() };
+        self.ohci1 = OhcInterface { idx: 1, ..Default::default() };
+        self.sd0.reset();
+        self.sd1.reset();
+
+        self.memories.set_mapping(false, false);
+        self.tasks.clear();
+        self.cache_control.invalidate();
+    }
+
     pub fn install_debuginfo(&mut self, debuginfo: Dwarf<EndianArcSlice<BigEndian>>) {
         if !DEBUGINFO.debuginfo.set(debuginfo).is_ok() {
             error!(target: "Other", "Debug info already installed");

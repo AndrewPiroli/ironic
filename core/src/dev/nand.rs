@@ -154,6 +154,13 @@ impl NandInterface {
             reg,
         })
     }
+    /// Reset the controller registers. The flash contents are untouched.
+    pub fn reset(&mut self) {
+        self.reg = NandRegisters {
+            ctrl: 0, cfg: 0, addr1: 0, addr2: 0, databuf: 0, eccbuf: 0, unk: 0,
+            _cycle: 0, current_page: 0, current_poff: 0,
+        };
+    }
     /// Read data from the specified offset in the NAND flash into some buffer
     pub fn read_data(&self, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
         self.data.read_buf(off, dst)

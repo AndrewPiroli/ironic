@@ -397,17 +397,17 @@ impl Backend for InterpBackend {
                 self.cpu.irq_input = bus.hlwd.irq.arm_irq_output;
 
                 let shutdown_requested = bus.hlwd.shutdown_requested;
-                let reset_requested = bus.hlwd.reset_requested;
-                if reset_requested {
-                    bus.hlwd.reset_requested = false;
-                    // A system reset also drops Broadway back into reset.
-                    bus.hlwd.ppc_on = false;
+                let reset_requested = bus.hlwd.reset_requested.take();
+                if reset_requested.is_some() {
+                    // Reset the entire SoC (all blocks and registers, and drop
+                    // Broadway back into reset), not just Starlet.
+                    bus.reset();
                 }
                 (shutdown_requested, reset_requested)
             } else {
                 let bus = self.bus.read();
                 self.cpu.irq_input = bus.hlwd.irq.arm_irq_output;
-                (bus.hlwd.shutdown_requested, false)
+                (bus.hlwd.shutdown_requested, None)
             };
 
             if shutdown_requested {
@@ -415,8 +415,8 @@ impl Backend for InterpBackend {
                 break;
             }
 
-            if reset_requested {
-                info!(target: "Other", "Guest requested system reset via HW_RESETS[RSTBINB/CRSTB], restarting ARM core");
+            if let Some(source) = reset_requested {
+                info!(target: "Other", "System reset requested by {source}");
                 self.cpu = Cpu::new(self.bus.clone());
                 self.boot_status = BootStatus::Boot0;
                 continue;

@@ -105,6 +105,22 @@ impl Card {
 }
 
 impl Card {
+    /// Return the card to its power-on state. The backing image (and therefore its
+    /// contents, capacity and CSD) is kept, exactly like pulling the power on a real card.
+    pub(super) fn reset(&mut self) {
+        self.state = Default::default();
+        self.acmd = false;
+        self.ocr = OcrReg::new(self.capacity);
+        self.cid = Default::default();
+        self.rca = None;
+        self.selected = false;
+        self.rw_index = Default::default();
+        self.bus_width = 0;
+        self.reading_status = false;
+        self.sd_status_buf = [0; 64];
+        self.last_wr_blocks = 0;
+    }
+
     pub(super) fn present(&self) -> bool {
         self.available
     }
