@@ -122,7 +122,7 @@ impl MmioDevice for ProcessorInterface {
     type Width = u32;
     fn read(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
         let val = match off {
-            0x00 => self.intsr.0,
+            0x00 => self.intsr.0 | FlipperIrq::ResetSwitchState as u32,
             0x04 => self.intmr.0,
             0x0c => self.fifo_base_start,
             0x10 => self.fifo_base_end,
@@ -141,7 +141,9 @@ impl MmioDevice for ProcessorInterface {
         match off {
             0x00 => {
                 debug!(target: "PI", "status bits {:08x} cleared", val);
-                self.intsr.0 = (self.intsr.0 & !val) | self.input_levels;
+                // Reset switch state is active-low and never reads as pressed
+                self.intsr.0 = (self.intsr.0 & !val) | self.input_levels
+                    | FlipperIrq::ResetSwitchState as u32;
             },
             0x04 => {
                 info!(target: "PI", "INTMR={val:08x}");
