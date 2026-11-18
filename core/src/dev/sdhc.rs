@@ -234,6 +234,9 @@ pub struct SDInterface {
     insert_raised: bool,
     tx: TransferState,
     block_bytes_left: AtomicU32,
+    /// Bytes of the current block already moved by SDMA. An SDMA boundary may
+    /// fall in the middle of a block, so progress has to survive between DoDma runs.
+    dma_block_done: usize,
     device: SdDevice,
 }
 
@@ -254,6 +257,7 @@ impl SDInterface {
             insert_raised: false,
             tx: TransferState::Idle,
             block_bytes_left: AtomicU32::new(0),
+            dma_block_done: 0,
             device,
         };
         new.init_hwinit_regs();
@@ -271,6 +275,7 @@ impl SDInterface {
         self.pending_interrupt_flags = 0;
         self.insert_raised = false;
         self.tx = TransferState::Idle;
+        self.dma_block_done = 0;
         self.block_bytes_left.store(0, std::sync::atomic::Ordering::Relaxed);
         if let SdDevice::Card(card) = &mut self.device {
             card.reset();
@@ -318,6 +323,10 @@ impl SDInterface {
                 debug!(target: self.slot.log_target(), "Command {cmd:?}");
                 let arg = self.raw_read(SDRegisters::Argument.base_offset());
                 let needs_busy_clear = cmd.busy && !cmd.data_present;
+                if cmd.index == 12 {
+                    // STOP_TRANSMISSION ends whatever transfer is in flight.
+                    self.abort_transfer();
+                }
                 if matches!(cmd.index, 24 | 25) {
                     let blocks = self.raw_read(SDRegisters::BlockCount.base_offset() & 0xffff_fffc) >> 16;
                     self.device.note_write_blocks(blocks.max(1));
@@ -356,6 +365,7 @@ impl SDInterface {
                     let use_dma = self.raw_read(SDRegisters::TxMode.base_offset()) & 0x1 == 1;
                     if use_dma {
                         self.tx = TransferState::Dma(dir);
+                        self.dma_block_done = 0;
                         return Some(SDHCTask::DoDma(dir));
                     }
                     self.tx = TransferState::Pio(dir);
@@ -597,12 +607,14 @@ impl SDInterface {
         let card_detection_circuit_status = self.raw_read(SDRegisters::PresentState.base_offset()) & 0xf0000;
         self.register_file = [0; 256];
         self.pending_interrupt_flags = 0;
+        self.dma_block_done = 0;
         self.block_bytes_left.store(0, Ordering::Relaxed);
         self.init_hwinit_regs();
         self.raw_write(SDRegisters::PresentState.base_offset(), card_detection_circuit_status);
         self.abort_transfer();
     }
     fn abort_transfer(&mut self) {
+        self.dma_block_done = 0;
         if self.tx != TransferState::Idle {
             self.tx = TransferState::Idle;
             self.block_bytes_left.store(0, Ordering::Relaxed);
@@ -749,6 +761,7 @@ impl SDInterface {
         let ps = self.raw_read(SDRegisters::PresentState.base_offset());
         self.setreg(SDRegisters::PresentState, ps & !kill_mask);
         self.tx = TransferState::Idle;
+        self.dma_block_done = 0;
         self.block_bytes_left.store(0, Ordering::Relaxed);
         self.device.end_transfer(false);
         const TRANSFER_COMPLETE_MASK: u32 = 1 << 1;
@@ -815,6 +828,10 @@ impl MmioDeviceMultiWidth for SDInterface {
         let regs = SDRegisters::get_affected_registers(off, old, val);
         debug!(target: self.slot.log_target(), "affected registers: {:?}", regs);
         let mut send_task = None;
+        let touches_irq_line = regs.iter().any(|r| matches!(r,
+            SDRegisters::NormalIntStatus | SDRegisters::ErrorIntStatus |
+            SDRegisters::NormalIntSignalEnable | SDRegisters::ErrorIntSignalEnable |
+            SDRegisters::NormalIntStatusEnable | SDRegisters::SoftwareReset));
         for reg in regs {
             if let Some(task) = self.run_write_handler(reg, old, val) {
                 if send_task.is_none() {
@@ -826,7 +843,9 @@ impl MmioDeviceMultiWidth for SDInterface {
             }
         }
         self.sync_wifi_interrupt();
-        if send_task.is_none() && self.wifi_interrupt_signaled() {
+        if send_task.is_none() && (touches_irq_line || self.wifi_interrupt_signaled()) {
+            // The write may have acked or masked the interrupt source;
+            // re-evaluate the level driven into Hollywood.
             send_task = Some(BusTask::SDHC(self.slot, SDHCTask::RaiseInt));
         }
         return Ok(send_task);
@@ -878,18 +897,24 @@ impl Bus {
             target_cycle: self.cycle.load(std::sync::atomic::Ordering::Relaxed) + delay,
         });
     }
+    /// The SDHC interrupt output is a level: (status & signal enable) != 0. Hollywood
+    /// re-latches its flag on ack while the level is still high, so an interrupt raised
+    /// while the guest is mid-ISR can't be lost.
+    fn sdhc_sync_irq(&mut self, slot: SdhcSlot) {
+        let level = self.sdhc(slot).interrupt_signaled();
+        self.hlwd.irq.set_level(slot.irq(), level, &mut self.hlwd.pi);
+    }
     pub(crate) fn handle_task_sdhc(&mut self, _access: AccessContext, slot: SdhcSlot, task: SDHCTask) {
-        let irq = slot.irq();
         let log = slot.log_target();
         match task {
             SDHCTask::RaiseInt => {
-                debug!(target: log, "Raising SDHC interrupt.");
-                self.hlwd.irq.assert(irq, &mut self.hlwd.pi);
+                debug!(target: log, "Syncing SDHC interrupt line.");
+                self.sdhc_sync_irq(slot);
             },
             SDHCTask::SendBufferReady(dir) => {
-                let assert_irq = self.sdhc(slot).buffer_ready(dir);
+                self.sdhc(slot).buffer_ready(dir);
                 self.sdhc_schedule(slot, SDHCTask::IOPoll);
-                if assert_irq { self.hlwd.irq.assert(irq, &mut self.hlwd.pi); }
+                self.sdhc_sync_irq(slot);
             },
             SDHCTask::DoDma(dir) => { // carefulling in progress
                 let sysaddr = self.sdhc(slot).raw_read(SDRegisters::SystemAddress.base_offset());
@@ -901,38 +926,46 @@ impl Bus {
                 let mut block_count = self.sdhc(slot).blocks_remaining();
                 let mut current_addr = sysaddr;
                 debug!(target: log, "Starting DMA {dir:?} Tx at sysaddr: {sysaddr:x}");
-                let block_len = self.sdhc(slot).block_size() as u32;
-                let mut buf = vec![0u8; block_len as usize];
-                while current_addr + block_len <= stop_addr && block_count > 0 {
+                let block_len = self.sdhc(slot).block_size();
+                let mut done = self.sdhc(slot).dma_block_done;
+                let mut buf = vec![0u8; block_len];
+                // SDMA boundaries (and unaligned buffers) may split a card block, so move
+                // data in chunks and remember how far into the block we are.
+                while current_addr < stop_addr && block_count > 0 {
+                    let count = (block_len - done).min((stop_addr - current_addr) as usize);
+                    let chunk = &mut buf[..count];
                     match dir {
                         TxDir::Read => {
-                            self.sdhc(slot).device.read_data(&mut buf).unwrap();
-                            self.dma_write(Requester::Soc, current_addr, &buf).unwrap();
+                            self.sdhc(slot).device.read_data(chunk).unwrap();
+                            self.dma_write(Requester::Soc, current_addr, chunk).unwrap();
                         },
                         TxDir::Write => {
-                            self.dma_read(Requester::Soc, current_addr, &mut buf).unwrap();
-                            self.sdhc(slot).device.write_data(&buf).unwrap();
+                            self.dma_read(Requester::Soc, current_addr, chunk).unwrap();
+                            self.sdhc(slot).device.write_data(chunk).unwrap();
                         },
                     }
-                    block_count -= 1;
-                    current_addr += block_len;
+                    done += count;
+                    if done == block_len {
+                        done = 0;
+                        block_count -= 1;
+                    }
+                    current_addr += count as u32;
                 }
+                self.sdhc(slot).dma_block_done = done;
                 let send_dma_int = current_addr >= stop_addr;
                 let send_tx_complete = block_count == 0;
-                debug!(target: log, "DMA Transfer completed after {} blocks. Reached DMA Boundry: {send_dma_int}. Reached Block Count: {send_tx_complete}", (current_addr-sysaddr) / block_len);
+                debug!(target: log, "DMA Transfer completed after {} blocks. Reached DMA Boundry: {send_dma_int}. Reached Block Count: {send_tx_complete}", (current_addr - sysaddr) as usize / block_len);
                 self.sdhc(slot).setreg(SDRegisters::BlockCount, block_count);
                 self.sdhc(slot).setreg(SDRegisters::SystemAddress, current_addr);
                 if send_tx_complete { // TX Complete has higher priority than DMA complete. Never send both!
-                    if self.sdhc(slot).tx_complete() {
-                        self.hlwd.irq.assert(irq, &mut self.hlwd.pi);
-                    }
+                    self.sdhc(slot).tx_complete();
+                    self.sdhc_sync_irq(slot);
                 }
                 else if send_dma_int {
                     // Paused at a DMA buffer boundary; the driver resumes us by
                     // writing the next System Address.
-                    if self.sdhc(slot).dma_int() {
-                        self.hlwd.irq.assert(irq, &mut self.hlwd.pi);
-                    }
+                    self.sdhc(slot).dma_int();
+                    self.sdhc_sync_irq(slot);
                 }
                 else {
                     unreachable!("SDHC DMA Logic Error");
@@ -955,15 +988,16 @@ impl Bus {
                 else if self.sdhc(slot).blocks_remaining() > 0 {
                     self.sdhc_schedule(slot, SDHCTask::SendBufferReady(dir));
                 }
-                else if self.sdhc(slot).tx_complete() {
-                    self.hlwd.irq.assert(irq, &mut self.hlwd.pi);
+                else {
+                    self.sdhc(slot).tx_complete();
+                    self.sdhc_sync_irq(slot);
                 }
             },
         }
         if slot == SdhcSlot::Sd1 {
             self.sdhc(slot).sync_wifi_interrupt();
             if self.sdhc(slot).wifi_interrupt_signaled() {
-                self.hlwd.irq.assert(irq, &mut self.hlwd.pi);
+                self.hlwd.irq.assert(slot.irq(), &mut self.hlwd.pi);
             }
         }
     }
