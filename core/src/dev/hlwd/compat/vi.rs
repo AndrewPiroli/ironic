@@ -252,16 +252,19 @@ impl VideoInterface {
     pub fn irq_pending(&self) -> bool {
         [self.di0, self.di1, self.di2, self.di3]
             .into_iter()
-            .any(|reg| (reg & DI_STATUS) != 0 && (reg & DI_ENABLE) != 0)
+            .any(|reg| (reg & DI_STATUS) != 0)
     }
 
+    // STATUS is a latch set only when the beam crosses the target (with ENABLE set at that time).
+    // Writing bit 31 = 0 clears it.  Writing bit 31 = 1 has no effect (can neither clear nor set
+    // it).  ENABLE does not gate the PI line once latched.
     fn write_di_register(reg: &mut u32, val: u32) {
-        *reg = val;
+        let status = if val & DI_STATUS == 0 { 0 } else { *reg & DI_STATUS };
+        *reg = (val & !DI_STATUS) | status;
     }
 
     fn write_di_register_hi(reg: &mut u32, val: u16) {
-        let hi = (val as u32) << 16;
-        *reg = (*reg & 0x0000ffff) | hi;
+        Self::write_di_register(reg, (*reg & 0x0000ffff) | ((val as u32) << 16));
     }
 
     fn write_di_register_lo(reg: &mut u32, val: u16) {
