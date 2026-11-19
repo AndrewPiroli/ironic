@@ -3,6 +3,7 @@ pub mod decode;
 pub mod dispatch;
 pub mod mmio;
 pub mod task;
+pub mod io;
 use std::env::current_dir;
 use std::path::Path;
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use log::error;
 use parking_lot::RwLock;
 
 use crate::bus::task::*;
+use crate::bus::io::IoPool;
 
 use crate::mem::{*, wrappers::Boot0};
 use crate::dev::hlwd::*;
@@ -123,6 +125,9 @@ pub struct Bus {
 
     /// Queue for pending work on I/O devices.
     pub tasks: Vec<Task>,
+    /// Worker that performs all host storage I/O off the emulation thread.
+    pub io: IoPool,
+
     pub cycle: Arc<AtomicUsize>,
 }
 impl Bus {
@@ -142,6 +147,7 @@ impl Bus {
             sd1: SDInterface::new_sd1(),
 
             tasks: Vec::new(),
+            io: IoPool::new(),
             cycle: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -162,6 +168,8 @@ impl Bus {
 
         self.memories.set_mapping(false, false);
         self.tasks.clear();
+        // Commands still waiting on host I/O die with the reset.
+        self.io.invalidate();
         self.cache_control.invalidate();
     }
 

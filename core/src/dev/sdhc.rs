@@ -13,6 +13,8 @@ use crate::bus::prim::*;
 use crate::bus::mmio::*;
 use crate::bus::task::*;
 use crate::bus::Bus;
+use crate::bus::io::*;
+use parking_lot::Mutex;
 use super::hlwd::irq::HollywoodIrq;
 use card::Card;
 use device::{CmdRes, Response, SdDevice, TxDir};
@@ -51,6 +53,8 @@ pub enum SDHCTask {
     SendBufferReady(TxDir),
     IOPoll,
     DoDma(TxDir),
+    /// A PIO write block has been fully received; post it to the host storage.
+    PioWriteFlush,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -226,6 +230,13 @@ enum TransferState {
     Dma(TxDir),
 }
 
+/// A block fetched by the I/O worker for a PIO read, handed out word by word.
+#[derive(Default)]
+struct PioReadBuf {
+    data: Vec<u8>,
+    pos: usize,
+}
+
 #[repr(C, align(64))]
 pub struct SDInterface {
     register_file: [u8; 256],
@@ -238,6 +249,15 @@ pub struct SDInterface {
     /// fall in the middle of a block, so progress has to survive between DoDma runs.
     dma_block_done: usize,
     device: SdDevice,
+    /// Bumped whenever the transfer in flight is thrown away, so I/O worker
+    /// completions for it can be recognized as stale and dropped.
+    io_gen: u32,
+    /// An SDMA read is waiting on the I/O worker.
+    dma_inflight: bool,
+    /// Data for the PIO read block currently being consumed.
+    pio_rd: Mutex<PioReadBuf>,
+    /// Words received so far for the PIO write block.
+    pio_wr: Vec<u8>,
 }
 
 impl SDInterface {
@@ -259,6 +279,10 @@ impl SDInterface {
             block_bytes_left: AtomicU32::new(0),
             dma_block_done: 0,
             device,
+            io_gen: 0,
+            dma_inflight: false,
+            pio_rd: Mutex::new(PioReadBuf::default()),
+            pio_wr: Vec::new(),
         };
         new.init_hwinit_regs();
         if slot == SdhcSlot::Sd1 {
@@ -276,11 +300,20 @@ impl SDInterface {
         self.insert_raised = false;
         self.tx = TransferState::Idle;
         self.dma_block_done = 0;
+        self.invalidate_io();
         self.block_bytes_left.store(0, std::sync::atomic::Ordering::Relaxed);
         if let SdDevice::Card(card) = &mut self.device {
             card.reset();
         }
         self.init_hwinit_regs();
+    }
+
+    /// Forget any host I/O and staged data belonging to the current transfer.
+    fn invalidate_io(&mut self) {
+        self.io_gen = self.io_gen.wrapping_add(1);
+        self.dma_inflight = false;
+        *self.pio_rd.lock() = PioReadBuf::default();
+        self.pio_wr.clear();
     }
 
     fn init_hwinit_regs(&mut self) {
@@ -441,7 +474,15 @@ impl SDInterface {
                         SdhcSlot::Sd0 => new.to_be_bytes(),
                         SdhcSlot::Sd1 => new.to_le_bytes(),
                     };
-                    if let Err(e) = self.device.write_data(&bytes[..count]) {
+                    if self.device.is_card() {
+                        // The block is staged here and posted to the host storage in one go
+                        // (off the emulation thread) once the guest has written all of it.
+                        self.pio_wr.extend_from_slice(&bytes[..count]);
+                        if self.block_bytes_left.load(Ordering::Relaxed) == 0 {
+                            return Some(SDHCTask::PioWriteFlush);
+                        }
+                    }
+                    else if let Err(e) = self.device.write_data(&bytes[..count]) {
                         error!(target: self.slot.log_target(), "BufferDataPort write failed: {e:#}");
                     }
                 }
@@ -608,6 +649,7 @@ impl SDInterface {
         self.register_file = [0; 256];
         self.pending_interrupt_flags = 0;
         self.dma_block_done = 0;
+        self.invalidate_io();
         self.block_bytes_left.store(0, Ordering::Relaxed);
         self.init_hwinit_regs();
         self.raw_write(SDRegisters::PresentState.base_offset(), card_detection_circuit_status);
@@ -615,6 +657,7 @@ impl SDInterface {
     }
     fn abort_transfer(&mut self) {
         self.dma_block_done = 0;
+        self.invalidate_io();
         if self.tx != TransferState::Idle {
             self.tx = TransferState::Idle;
             self.block_bytes_left.store(0, Ordering::Relaxed);
@@ -867,7 +910,20 @@ impl SDInterface {
             bail!("SDHC read past the end of the current block");
         };
         let mut buf = [0u8; 4];
-        self.device.read_data(&mut buf[..count])?;
+        let staged = {
+            let mut p = self.pio_rd.lock();
+            if p.pos + count <= p.data.len() {
+                buf[..count].copy_from_slice(&p.data[p.pos..p.pos + count]);
+                p.pos += count;
+                true
+            }
+            else {
+                false
+            }
+        };
+        if !staged {
+            self.device.read_data(&mut buf[..count])?;
+        }
         let word = match self.slot {
             SdhcSlot::Sd0 => u32::from_be_bytes(buf),
             SdhcSlot::Sd1 => u32::from_le_bytes(buf),
@@ -904,6 +960,72 @@ impl Bus {
         let level = self.sdhc(slot).interrupt_signaled();
         self.hlwd.irq.set_level(slot.irq(), level, &mut self.hlwd.pi);
     }
+    /// Tell the guest a PIO buffer is ready, and keep polling for it to be drained.
+    fn sdhc_buffer_ready(&mut self, slot: SdhcSlot, dir: TxDir) {
+        self.sdhc(slot).buffer_ready(dir);
+        self.sdhc_schedule(slot, SDHCTask::IOPoll);
+        self.sdhc_sync_irq(slot);
+    }
+
+    /// Commit the state of an SDMA run whose data has now been moved.
+    fn sdhc_finish_dma(&mut self, slot: SdhcSlot, fin: SdDmaFinish) {
+        let log = slot.log_target();
+        let block_len = self.sdhc(slot).block_size();
+        self.sdhc(slot).dma_block_done = fin.done;
+        let send_dma_int = fin.new_addr >= fin.stop_addr;
+        let send_tx_complete = fin.block_count == 0;
+        debug!(target: log, "DMA Transfer completed after {} blocks. Reached DMA Boundry: {send_dma_int}. Reached Block Count: {send_tx_complete}", (fin.new_addr - fin.sysaddr) as usize / block_len);
+        self.sdhc(slot).setreg(SDRegisters::BlockCount, fin.block_count);
+        self.sdhc(slot).setreg(SDRegisters::SystemAddress, fin.new_addr);
+        if send_tx_complete { // TX Complete has higher priority than DMA complete. Never send both!
+            self.sdhc(slot).tx_complete();
+            self.sdhc_sync_irq(slot);
+        }
+        else if send_dma_int {
+            // Paused at a DMA buffer boundary; the driver resumes us by
+            // writing the next System Address.
+            self.sdhc(slot).dma_int();
+            self.sdhc_sync_irq(slot);
+        }
+        else {
+            unreachable!("SDHC DMA Logic Error");
+        }
+    }
+
+    /// A PIO read block arrived from the I/O worker.
+    pub(crate) fn handle_io_sd_pio(&mut self, slot: SdhcSlot, io_gen: u32, result: Result<Vec<u8>, String>) {
+        let log = slot.log_target();
+        let sd = self.sdhc(slot);
+        if sd.io_gen != io_gen || sd.tx != TransferState::Pio(TxDir::Read) {
+            debug!(target: log, "Dropping stale PIO read completion");
+            return;
+        }
+        let data = result.unwrap_or_else(|e| {
+            warn!(target: log, "SDHC PIO read failed: {e}; returning zeroes");
+            vec![0u8; sd.block_size()]
+        });
+        *sd.pio_rd.lock() = PioReadBuf { data, pos: 0 };
+        self.sdhc_buffer_ready(slot, TxDir::Read);
+    }
+
+    /// SDMA read data arrived from the I/O worker: deliver it and finish the run.
+    pub(crate) fn handle_io_sd_dma(&mut self, slot: SdhcSlot, io_gen: u32, fin: SdDmaFinish, result: Result<Vec<u8>, String>) -> anyhow::Result<()> {
+        let sd = self.sdhc(slot);
+        if sd.io_gen != io_gen {
+            debug!(target: slot.log_target(), "Dropping stale SDMA read completion");
+            return Ok(());
+        }
+        sd.dma_inflight = false;
+        let data = result.unwrap_or_else(|e| {
+            // Out-of-range accesses shouldn't crash the whole emulator
+            warn!(target: slot.log_target(), "SDHC DMA read failed: {e}; returning zeroes");
+            vec![0u8; (fin.new_addr - fin.sysaddr) as usize]
+        });
+        self.dma_write(Requester::Soc, fin.sysaddr, &data)?;
+        self.sdhc_finish_dma(slot, fin);
+        Ok(())
+    }
+
     pub(crate) fn handle_task_sdhc(&mut self, _access: AccessContext, slot: SdhcSlot, task: SDHCTask) {
         let log = slot.log_target();
         match task {
@@ -912,69 +1034,109 @@ impl Bus {
                 self.sdhc_sync_irq(slot);
             },
             SDHCTask::SendBufferReady(dir) => {
-                self.sdhc(slot).buffer_ready(dir);
-                self.sdhc_schedule(slot, SDHCTask::IOPoll);
-                self.sdhc_sync_irq(slot);
+                if dir == TxDir::Read && self.sdhc(slot).blocks_remaining() > 0 {
+                    // Fetch the block from host storage first; the guest is told
+                    // the buffer is ready once it has actually arrived.
+                    let len = self.sdhc(slot).block_size();
+                    let io_gen = self.sdhc(slot).io_gen;
+                    if let Some((backing, off)) = self.sdhc(slot).device.io_span(len) {
+                        self.io.submit(IoRequest {
+                            backing, off,
+                            op: IoOp::Read { len },
+                            kind: IoKind::SdPioRead { slot, io_gen },
+                        });
+                        return;
+                    }
+                }
+                self.sdhc_buffer_ready(slot, dir);
+            },
+            SDHCTask::PioWriteFlush => {
+                let data = std::mem::take(&mut self.sdhc(slot).pio_wr);
+                match self.sdhc(slot).device.io_span(data.len()) {
+                    Some((backing, off)) => self.io.post_write(backing, off, data),
+                    None => if let Err(e) = self.sdhc(slot).device.write_data(&data) {
+                        error!(target: log, "BufferDataPort write failed: {e:#}");
+                    },
+                }
             },
             SDHCTask::DoDma(dir) => { // carefulling in progress
+                if self.sdhc(slot).dma_inflight {
+                    warn!(target: log, "SDMA resumed while a read is still in flight; ignoring");
+                    return;
+                }
                 let sysaddr = self.sdhc(slot).raw_read(SDRegisters::SystemAddress.base_offset());
                 let buff_boundry = 0x1000u32 << ((self.sdhc(slot).raw_read(SDRegisters::BlockSize.base_offset()) & 0x7000) >> 12);
                 let stop_addr = match sysaddr.checked_add(buff_boundry) { // mini always sets 512k boundry size, even if that would overrun the address space
                     Some(x) => (x + 1) & !(buff_boundry - 1),
                     None => u32::MAX,
                 };
-                let mut block_count = self.sdhc(slot).blocks_remaining();
-                let mut current_addr = sysaddr;
-                debug!(target: log, "Starting DMA {dir:?} Tx at sysaddr: {sysaddr:x}");
+                let block_count = self.sdhc(slot).blocks_remaining();
                 let block_len = self.sdhc(slot).block_size();
-                let mut done = self.sdhc(slot).dma_block_done;
-                let mut buf = vec![0u8; block_len];
-                // SDMA boundaries (and unaligned buffers) may split a card block, so move
-                // data in chunks and remember how far into the block we are.
-                while current_addr < stop_addr && block_count > 0 {
-                    let count = (block_len - done).min((stop_addr - current_addr) as usize);
-                    let chunk = &mut buf[..count];
-                    match dir {
-                        TxDir::Read => {
-                            if let Err(e) = self.sdhc(slot).device.read_data(chunk) {
-                                warn!(target: log, "SDHC DMA read failed: {e:#}; returning zeroes");
-                                chunk.fill(0);
+                let done = self.sdhc(slot).dma_block_done;
+                debug!(target: log, "Starting DMA {dir:?} Tx at sysaddr: {sysaddr:x}");
+                // SDMA boundaries (and unaligned buffers) may split a card block, so work
+                // out how far this run goes and where it leaves off inside the block.
+                let total = if block_count > 0 {
+                    ((stop_addr.saturating_sub(sysaddr)) as usize).min(block_count as usize * block_len - done)
+                } else { 0 };
+                let end = done + total;
+                let fin = SdDmaFinish {
+                    sysaddr,
+                    stop_addr,
+                    new_addr: sysaddr + total as u32,
+                    block_count: block_count - (end / block_len) as u32,
+                    done: end % block_len,
+                };
+                let span = if total > 0 { self.sdhc(slot).device.io_span(total) } else { None };
+                match (dir, span) {
+                    (TxDir::Read, Some((backing, off))) => {
+                        // The card image is read by the I/O worker; we pick up in handle_io_sd_dma.
+                        let io_gen = self.sdhc(slot).io_gen;
+                        self.sdhc(slot).dma_inflight = true;
+                        self.io.submit(IoRequest {
+                            backing, off,
+                            op: IoOp::Read { len: total },
+                            kind: IoKind::SdDmaRead { slot, io_gen, fin },
+                        });
+                        return;
+                    },
+                    (TxDir::Write, Some((backing, off))) => {
+                        // Snapshot the guest's data now, let the worker commit it (posted).
+                        let mut buf = vec![0u8; total];
+                        self.dma_read(Requester::Soc, sysaddr, &mut buf).unwrap();
+                        self.io.post_write(backing, off, buf);
+                    },
+                    (dir, None) => {
+                        // Data that isn't on the host disk (SDIO, status registers).
+                        let mut buf = vec![0u8; block_len];
+                        let mut d = done;
+                        let mut addr = sysaddr;
+                        let mut left = total;
+                        while left > 0 {
+                            let count = (block_len - d).min(left);
+                            let chunk = &mut buf[..count];
+                            match dir {
+                                TxDir::Read => {
+                                    if let Err(e) = self.sdhc(slot).device.read_data(chunk) {
+                                        warn!(target: log, "SDHC DMA read failed: {e:#}; returning zeroes");
+                                        chunk.fill(0);
+                                    }
+                                    self.dma_write(Requester::Soc, addr, chunk).unwrap();
+                                },
+                                TxDir::Write => {
+                                    self.dma_read(Requester::Soc, addr, chunk).unwrap();
+                                    if let Err(e) = self.sdhc(slot).device.write_data(chunk) {
+                                        warn!(target: log, "SDHC DMA write failed: {e:#}; data dropped");
+                                    }
+                                },
                             }
-                            self.dma_write(Requester::Soc, current_addr, chunk).unwrap();
-                        },
-                        TxDir::Write => {
-                            self.dma_read(Requester::Soc, current_addr, chunk).unwrap();
-                            if let Err(e) = self.sdhc(slot).device.write_data(chunk) {
-                                warn!(target: log, "SDHC DMA write failed: {e:#}; data dropped");
-                            }
-                        },
-                    }
-                    done += count;
-                    if done == block_len {
-                        done = 0;
-                        block_count -= 1;
-                    }
-                    current_addr += count as u32;
+                            d = (d + count) % block_len;
+                            addr += count as u32;
+                            left -= count;
+                        }
+                    },
                 }
-                self.sdhc(slot).dma_block_done = done;
-                let send_dma_int = current_addr >= stop_addr;
-                let send_tx_complete = block_count == 0;
-                debug!(target: log, "DMA Transfer completed after {} blocks. Reached DMA Boundry: {send_dma_int}. Reached Block Count: {send_tx_complete}", (current_addr - sysaddr) as usize / block_len);
-                self.sdhc(slot).setreg(SDRegisters::BlockCount, block_count);
-                self.sdhc(slot).setreg(SDRegisters::SystemAddress, current_addr);
-                if send_tx_complete { // TX Complete has higher priority than DMA complete. Never send both!
-                    self.sdhc(slot).tx_complete();
-                    self.sdhc_sync_irq(slot);
-                }
-                else if send_dma_int {
-                    // Paused at a DMA buffer boundary; the driver resumes us by
-                    // writing the next System Address.
-                    self.sdhc(slot).dma_int();
-                    self.sdhc_sync_irq(slot);
-                }
-                else {
-                    unreachable!("SDHC DMA Logic Error");
-                }
+                self.sdhc_finish_dma(slot, fin);
             },
             SDHCTask::IOPoll => {
                 let left = self.sdhc(slot).block_bytes_left.load(Ordering::Relaxed);

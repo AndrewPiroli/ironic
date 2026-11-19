@@ -236,6 +236,9 @@ impl Bus {
     /// Does not advance `self.cycle`.
     pub fn step(&mut self, cpu_cycle: usize) -> anyhow::Result<()> {
         self.handle_step_hlwd(cpu_cycle)?;
+        if self.io.has_completions() {
+            self.poll_io()?;
+        }
         if !self.tasks.is_empty() {
             self.drain_tasks()?;
         }
@@ -244,7 +247,7 @@ impl Bus {
 
     /// Whether `step()` would actually need to mutate anything right now.
     pub fn step_needs_write(&self, cpu_cycle: usize) -> bool {
-        self.step_would_mutate(cpu_cycle) || !self.tasks.is_empty()
+        self.step_would_mutate(cpu_cycle) || !self.tasks.is_empty() || self.io.has_completions()
     }
 
     /// Dispatch all of the pending tasks on the Bus.
@@ -257,6 +260,7 @@ impl Bus {
                 let access = task.access;
                 match task.kind {
                     BusTask::SysReset => self.hlwd.irq.assert(HollywoodIrq::SysReset, &mut self.hlwd.pi),
+                    BusTask::IoSubmit(req) => self.io.submit(*req),
                     BusTask::Nand(x) => self.handle_task_nand(x)?,
                     BusTask::Aes(x) => self.handle_task_aes(x)?,
                     BusTask::Sha(x) => self.handle_task_sha(x)?,

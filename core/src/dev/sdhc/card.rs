@@ -1,6 +1,8 @@
 use std::{num::NonZeroU16, path::Path, sync::atomic::{AtomicUsize, Ordering}};
 use log::{debug, error, warn};
 
+use std::sync::Arc;
+use crate::bus::io::Backing;
 use crate::mem::{BigEndianMemory, WriteOption};
 use super::device::{CmdRes, Command, Response, TxDir};
 
@@ -35,7 +37,7 @@ use parking_lot::Mutex;
 pub(super) struct Card {
     available: bool,
     state: CardState,
-    backing_mem: Mutex<BigEndianMemory>,
+    backing_mem: Backing,
     acmd: bool,
     ocr: OcrReg,
     cid: CidReg,
@@ -89,7 +91,7 @@ impl Card {
         Ok(Self {
             available: card_inserted,
             state: Default::default(),
-            backing_mem: Mutex::new(backing_mem),
+            backing_mem: Arc::new(Mutex::new(backing_mem)),
             acmd: Default::default(),
             ocr: OcrReg::new(capacity),
             cid: Default::default(),
@@ -187,6 +189,19 @@ impl Card {
         }
         self.rw_index.store(index + buf.len(), Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Claim the next `len` bytes of the current transfer on the backing image, for
+    /// an access performed by the I/O worker: returns the storage and the byte offset,
+    /// and advances the transfer cursor. `None` when the data doesn't live in the
+    /// image (register/status reads) and must go through `read_data`/`write_data`.
+    pub(super) fn io_span(&mut self, len: usize) -> Option<(Backing, usize)> {
+        if self.reading_status || !self.available {
+            return None;
+        }
+        let index = self.rw_index.load(Ordering::Relaxed);
+        self.rw_index.store(index + len, Ordering::Relaxed);
+        Some((self.backing_mem.clone(), index))
     }
 
     pub(super) fn write_data(&mut self, buf: &[u8]) -> anyhow::Result<()> {
