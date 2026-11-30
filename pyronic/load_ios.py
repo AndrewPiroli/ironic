@@ -41,3 +41,4 @@ if res < 0:
 ipc.IOSIoctlv(esfd, ES.LaunchTitle, "qd:", ios_tid, tikviews, noret=True)
 print("Sorry no more feedback available. check the console to see if it worked!")
 
+ipc.shutdown()
