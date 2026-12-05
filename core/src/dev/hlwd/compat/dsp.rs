@@ -1,5 +1,5 @@
 use anyhow::bail;
-use log::info;
+use log::{debug, info};
 
 use crate::bus::prim::*;
 use crate::bus::mmio::*;
@@ -267,7 +267,7 @@ impl MmioDeviceMultiWidth for DigitalSignalProcessor {
             0x06 => self.mailbox_out_l = val,
             0x08 => self.unk_08 = val,
             0x0a => {
-                info!(target: "DSP", "CSR written with {val:x}");
+                debug!(target: "DSP", "CSR written with {val:x}");
                 // check RES bit
                 if val & 0x0001 == 0x0001 {
                     info!(target: "DSP", "DSP Reset");
@@ -290,17 +290,17 @@ impl MmioDeviceMultiWidth for DigitalSignalProcessor {
 
                 // sent interrupt bits
                 if val & 0x0008 == 0x0008 {
-                    info!(target: "DSP", "Clear AI Interrupt");
+                    debug!(target: "DSP", "Clear AI Interrupt");
                     self.control_status &= 0xfff7;
                 }
 
                 if val & 0x0020 == 0x0020 {
-                    info!(target: "DSP", "Clear ARAM Interrupt");
+                    debug!(target: "DSP", "Clear ARAM Interrupt");
                     self.control_status &= 0xffdf;
                 }
 
                 if val & 0x0080 == 0x0080 {
-                    info!(target: "DSP", "Clear DSP Interrupt");
+                    debug!(target: "DSP", "Clear DSP Interrupt");
                     self.control_status &= 0xff7f;
                 }
 
