@@ -27,6 +27,9 @@ pub enum BusTask {
     // SD Host Controller
     SDHC(SdhcSlot, SDHCTask),
 
+    /// A DSP ARAM DMA; only moves data when ARAM emulation is enabled.
+    AramDma { to_main: bool, aram: u32, main: u32, len: u32 },
+
     /// A completed 32-byte burst from the PI FIFO.
     PiFifo([u8; 32]),
 

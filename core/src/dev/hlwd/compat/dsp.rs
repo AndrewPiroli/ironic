@@ -325,16 +325,7 @@ impl MmioDeviceMultiWidth for DigitalSignalProcessor {
             0x28 => self.ar_dma_size_h = val,
             0x2a => {
                 self.ar_dma_size_l = val;
-
-                if self.ar_dma_size_h & 0x8000 == 0x8000 {
-                    info!(target: "DSP", "ARAM DMA operation: transfer from ARAM to Main Memory: {:x} (ARAM) to {:x} (Main Memory)", (self.ar_dma_araddr_h as u32) << 16 | self.ar_dma_araddr_l as u32, (self.ar_dma_mmaddr_h as u32) << 16 | self.ar_dma_mmaddr_l as u32);
-                }
-                else {
-                    info!(target: "DSP", "ARAM DMA operation: transfer from Main Memory to ARAM: {:x} (ARAM) from {:x} (Main Memory)", (self.ar_dma_araddr_h as u32) << 16 | self.ar_dma_araddr_l as u32, (self.ar_dma_mmaddr_h as u32) << 16 | self.ar_dma_mmaddr_l as u32);
-                }
-
-                // TODO: once emulating timing, raise ARDMASTAT for a bit first
-                self.control_status |= 0x0020; // raise ARINT
+                return Ok(Some(self.start_aram_dma()));
             }
             0x2c => self.unk_2c = val,
             0x2e => self.unk_2e = val,
@@ -369,16 +360,7 @@ impl MmioDeviceMultiWidth for DigitalSignalProcessor {
             0x28 => {
                 self.ar_dma_size_h = ((val & 0xffff0000) >> 16) as u16;
                 self.ar_dma_size_l = (val & 0x0000ffff) as u16;
-
-                if self.ar_dma_size_h & 0x8000 == 0x8000 {
-                    info!(target: "DSP", "ARAM DMA operation: transfer from ARAM to Main Memory: {:x} (ARAM) to {:x} (Main Memory)", (self.ar_dma_araddr_h as u32) << 16 | self.ar_dma_araddr_l as u32, (self.ar_dma_mmaddr_h as u32) << 16 | self.ar_dma_mmaddr_l as u32);
-                }
-                else {
-                    info!(target: "DSP", "ARAM DMA operation: transfer from Main Memory to ARAM: {:x} (ARAM) from {:x} (Main Memory)", (self.ar_dma_araddr_h as u32) << 16 | self.ar_dma_araddr_l as u32, (self.ar_dma_mmaddr_h as u32) << 16 | self.ar_dma_mmaddr_l as u32);
-                }
-
-                // TODO: once emulating timing, raise ARDMASTAT for a bit first
-                self.control_status |= 0x0020; // raise ARINT
+                return Ok(Some(self.start_aram_dma()));
             },
             0x30 => {
                 self.dma_start_addr_h = ((val & 0xffff0000) >> 16) as u16;
