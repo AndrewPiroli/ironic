@@ -201,7 +201,8 @@ impl MmioDevice for NandInterface {
     fn read(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
         let val = match off { 
             //0x00 => self.reg.ctrl,
-            0x00 => 0x0000_0001,
+            // The busy bit stays set until the I/O worker finishes the command
+            0x00 => 0x0000_0001 | (self.reg.ctrl & 0x8000_0000),
             0x04 => self.reg.cfg,
             0x08 => self.reg.addr1,
             0x0c => self.reg.addr2,
