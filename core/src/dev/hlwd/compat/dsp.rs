@@ -1,4 +1,5 @@
 use anyhow::bail;
+use std::time::{Duration, Instant};
 use log::{debug, info};
 
 use crate::bus::prim::*;
@@ -63,6 +64,12 @@ pub struct DigitalSignalProcessor {
     boot_handshake_count: Option<u32>,
 
     dspint_autoclear: Option<u32>,
+
+    /// When the currently playing AI DMA buffer finishes (raising AIINT and reloading)
+    aidma_deadline: Option<Instant>,
+
+    /// Instructions remaining until a started ARAM DMA raises ARINT
+    arint_delay: Option<u32>,
 }
 impl Default for DigitalSignalProcessor {
     fn default() -> Self {
@@ -79,6 +86,16 @@ const CSR_DSPINT: u16 = 0x0080;
 const CSR_DSPINTMSK: u16 = 0x0100;
 
 const DSPINT_AUTOCLEAR_DELAY: u32 = 64;
+
+/// Real ARAM DMAs take a while to finish, so ARINT must not be raised in the same instant the DMA
+/// is started.  Dolphin SDK relies on this to take time, else it breaks.
+const ARINT_DELAY: u32 = 8192;
+
+/// AI DMA control (offset 0x36): bit 15 = enable, low 15 bits = length in 32 byte blocks.
+const AIDMA_ENABLE: u16 = 0x8000;
+const AIDMA_LEN_MASK: u16 = 0x7fff;
+/// The DSP streams stereo 16-bit samples (4 bytes each) to the AI at 32 kHz.
+const AIDMA_BYTES_PER_SEC: u64 = 4 * 32000;
 
 impl DigitalSignalProcessor {
     pub fn new() -> Self {
@@ -128,6 +145,8 @@ impl DigitalSignalProcessor {
             _dma_src_ptr: 0,
             _dma_dest_ptr: 0,
             dspint_autoclear: None,
+            aidma_deadline: None,
+            arint_delay: None,
         }
     }
 
@@ -158,7 +177,34 @@ impl DigitalSignalProcessor {
             || (cs & CSR_DSPINT != 0 && cs & CSR_DSPINTMSK != 0)
     }
 
+    fn aidma_period(&self) -> Duration {
+        let bytes = (self.dma_control_length & AIDMA_LEN_MASK) as u64 * 32;
+        Duration::from_nanos(bytes * 1_000_000_000 / AIDMA_BYTES_PER_SEC)
+    }
+
     pub fn tick(&mut self, instrs: u32) {
+        if let Some(remaining) = self.arint_delay {
+            if remaining <= instrs {
+                self.control_status |= CSR_ARINT;
+                self.arint_delay = None;
+            } else {
+                self.arint_delay = Some(remaining - instrs);
+            }
+        }
+        // AI DMA: each time a buffer finishes playing, raise AIINT and reload the same buffer,
+        // which is what drives AX's audio frame callback
+        if let Some(deadline) = self.aidma_deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                if self.dma_control_length & AIDMA_ENABLE != 0 {
+                    self.control_status |= CSR_AIINT;
+                    self.aidma_deadline = Some(now + self.aidma_period());
+                } else {
+                    self.aidma_deadline = None;
+                }
+            }
+        }
+
         if let Some(remaining) = self.dspint_autoclear {
             if remaining <= instrs {
                 self.control_status &= !CSR_DSPINT;
@@ -210,7 +256,14 @@ impl MmioDeviceMultiWidth for DigitalSignalProcessor {
             0x34 => self.unk_34,
             0x36 => self.dma_control_length,
             0x38 => self.unk_38,
-            0x3a => self.dma_bytes_left,
+            0x3a => match self.aidma_deadline {
+                Some(deadline) => {
+                    let period = self.aidma_period().as_nanos().max(1);
+                    let left = deadline.saturating_duration_since(Instant::now()).as_nanos().min(period);
+                    ((self.dma_control_length & AIDMA_LEN_MASK) as u128 * left / period) as u16
+                },
+                None => 0,
+            },
             _ => { bail!("DSP 16-bit read from undefined offset {off:x}"); },
         };
         Ok(BusPacket::Half(val))
@@ -332,7 +385,18 @@ impl MmioDeviceMultiWidth for DigitalSignalProcessor {
             0x30 => self.dma_start_addr_h = val,
             0x32 => self.dma_start_addr_l = val,
             0x34 => self.unk_34 = val,
-            0x36 => self.dma_control_length = val,
+            0x36 => {
+                let was_enabled = self.dma_control_length & AIDMA_ENABLE != 0;
+                self.dma_control_length = val;
+                if val & AIDMA_ENABLE != 0 && val & AIDMA_LEN_MASK != 0 {
+                    if !was_enabled || self.aidma_deadline.is_none() {
+                        info!(target: "DSP", "AI DMA started: addr={:04x}{:04x}, len={:x} blocks", self.dma_start_addr_h, self.dma_start_addr_l, val & AIDMA_LEN_MASK);
+                        self.aidma_deadline = Some(Instant::now() + self.aidma_period());
+                    }
+                } else {
+                    self.aidma_deadline = None;
+                }
+            },
             0x38 => self.unk_38 = val,
             0x3a => self.dma_bytes_left = val,
             _ => { bail!("DSP 16-bit write {val:04x} to undefined offset {off:x}"); },
