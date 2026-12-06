@@ -1,3 +1,7 @@
+use std::sync::Arc;
+
+use parking_lot::{Mutex, MutexGuard};
+
 use crate::bus::prim::*;
 use crate::bus::mmio::*;
 use crate::bus::task::*;
@@ -16,14 +20,33 @@ pub const EFB_HEIGHT: usize = 528;
 /// Color accesses are 32-bit ARGB, depth accesses are 24-bit.
 ///
 /// XXX: the color plane is currently always treated as RGBA8; this is not accurate
-#[derive(Debug, Clone)]
+///
+/// The planes live behind their own lock, so that the GX worker thread can chew on the EFB for as
+/// long as it needs to without holding the whole Bus; CPU peeks/pokes just wait their turn.
+#[derive(Debug)]
 pub struct Efb {
+    planes: Arc<Mutex<EfbPlanes>>,
+}
+impl Default for Efb {
+    fn default() -> Self {
+        Self { planes: Arc::new(Mutex::new(EfbPlanes::default())) }
+    }
+}
+/// A cloned Efb is a deep copy, not another handle to the same planes (see `handle`)
+impl Clone for Efb {
+    fn clone(&self) -> Self {
+        Self { planes: Arc::new(Mutex::new(self.planes.lock().clone())) }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EfbPlanes {
     /// ARGB8888
     color: Vec<u32>,
     /// 24-bit depth, stored zero-extended
     depth: Vec<u32>,
 }
-impl Default for Efb {
+impl Default for EfbPlanes {
     fn default() -> Self {
         Self {
             color: vec![0; EFB_WIDTH * EFB_HEIGHT],
@@ -35,6 +58,33 @@ impl Default for Efb {
 enum Plane { Color, Depth }
 
 impl Efb {
+    /// Another handle to the same planes, for use off the Bus
+    pub fn handle(&self) -> Efb {
+        Efb { planes: self.planes.clone() }
+    }
+
+    /// Read a CPU-window word.  Takes only the EFB's own lock, so callers don't need the Bus.
+    pub fn read_word(&self, off: usize) -> u32 {
+        self.planes.lock().peek(off)
+    }
+
+    /// Write a CPU-window word.  Takes only the EFB's own lock, so callers don't need the Bus.
+    pub fn write_word(&self, off: usize, val: u32) {
+        self.planes.lock().poke(off, val);
+    }
+
+    /// Put the planes back to their power-on contents, keeping every outstanding handle valid
+    pub fn reset(&self) {
+        *self.planes.lock() = EfbPlanes::default();
+    }
+
+    /// Lock the planes for a batch of accesses
+    pub fn lock(&self) -> MutexGuard<'_, EfbPlanes> {
+        self.planes.lock()
+    }
+}
+
+impl EfbPlanes {
     /// Decode a CPU window offset into (plane, pixel index)
     fn decode(off: usize) -> Option<(Plane, usize)> {
         let x = (off >> 2) & 0x3ff;
@@ -89,10 +139,10 @@ impl Efb {
 impl MmioDevice for Efb {
     type Width = u32;
     fn read(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
-        Ok(BusPacket::Word(self.peek(off)))
+        Ok(BusPacket::Word(self.read_word(off)))
     }
     fn write(&mut self, _access: AccessContext, off: usize, val: u32) -> anyhow::Result<Option<BusTask>> {
-        self.poke(off, val);
+        self.write_word(off, val);
         Ok(None)
     }
 }

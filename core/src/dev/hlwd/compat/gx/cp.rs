@@ -255,6 +255,19 @@ fn color_size(presence: VtxCompPresence, format: VtxColorFormat) -> u32 {
     direct_indexed_size(presence, format.size())
 }
 
+/// Outcome of `Bus::gx_step`
+#[derive(Debug)]
+pub enum GxStep {
+    /// No complete command is available
+    Idle,
+    /// A command was executed and consumed
+    Done,
+    /// A PE copy was decoded but not run, and is not yet consumed.  The caller is expected to
+    /// `render` it without holding the Bus, then `gx_pe_copy_write` it and `gx_consume` the
+    /// command.  Until then the FIFO still looks unconsumed, so the CP reads as busy.
+    PeCopy { job: PeCopyJob, consumed: u32 },
+}
+
 /// Known opcodes that the CP can consume
 #[derive(Debug, PartialEq)]
 enum GxCpOpcode {
@@ -351,8 +364,30 @@ impl Bus {
         Ok(val)
     }
 
+    /// Advance the CP past `consumed` bytes of FIFO
+    pub fn gx_consume(&mut self, consumed: u32) {
+        self.hlwd.gx.cp.fifo_rd_ptr = self.gx_fifo_addr(consumed);
+        self.hlwd.gx.cp.fifo_rw_distance -= consumed;
+        self.hlwd.gx.cp.update_breakpoint_latch();
+    }
+
+    /// Drain the FIFO synchronously, on whoever's calling.  Used when there's no GX worker thread.
     pub fn gx_process_fifo(&mut self) -> anyhow::Result<()> {
-        while self.hlwd.gx.cp.fifo_rw_distance != 0 {
+        while !matches!(self.gx_step(false)?, GxStep::Idle) {}
+        Ok(())
+    }
+
+    /// Decode and execute a single command out of the FIFO.
+    ///
+    /// With `defer` set, commands that can take a long time to execute (see `GxStep::PeCopy`) are
+    /// decoded but not executed or consumed, and handed back for the caller to run without
+    /// holding the Bus.
+    pub fn gx_step(&mut self, defer: bool) -> anyhow::Result<GxStep> {
+        let mut deferred = None;
+        {
+            if self.hlwd.gx.cp.fifo_rw_distance == 0 {
+                return Ok(GxStep::Idle);
+            }
             // We at least have an opcode, handle it
             let opc_byte = self.read8(Requester::Soc, self.gx_fifo_addr(0))?;
             let mut consumed = 1;
@@ -433,7 +468,13 @@ impl Bus {
                                     self.hlwd.gx.pe.request_finish_irq();
                                 },
                                 Some(BpEvent::PeCopy(val)) => {
-                                    self.gx_pe_copy(val)?;
+                                    if defer {
+                                        deferred = Some(PeCopyJob::new(&self.hlwd.gx.bp.regs, val));
+                                    } else {
+                                        let job = PeCopyJob::new(&self.hlwd.gx.bp.regs, val);
+                                        let lines = job.render(&self.hlwd.gx.efb);
+                                        self.gx_pe_copy_write(&job, &lines)?;
+                                    }
                                 },
                                 None => {},
                             }
@@ -503,14 +544,15 @@ impl Bus {
 
             if needed > 0 {
                 debug!(target: "CP", "Need {} more bytes for this command", needed);
-                break;
+                return Ok(GxStep::Idle);
             }
 
-            self.hlwd.gx.cp.fifo_rd_ptr = self.gx_fifo_addr(consumed);
-            self.hlwd.gx.cp.fifo_rw_distance -= consumed;
-            self.hlwd.gx.cp.update_breakpoint_latch();
+            if let Some(job) = deferred {
+                return Ok(GxStep::PeCopy { job, consumed });
+            }
+            self.gx_consume(consumed);
         }
-        Ok(())
+        Ok(GxStep::Done)
     }
 }
 impl MmioDeviceMultiWidth for CommandProcessor {
@@ -632,17 +674,30 @@ fn argb_to_ycbcr(argb: u32) -> (f64, f64, f64) {
     )
 }
 
-impl Bus {
-    /// BP 0x52: PE Copy Execute
-    ///
-    /// Only EFB -> XFB copies (and the optional clear) are handled for now.
-    /// TODO: no copy filter, gamma, or half-scale; vertical scaling is nearest-neighbor
-    fn gx_pe_copy(&mut self, cmd: u32) -> anyhow::Result<()> {
-        const COPY_Y_SCALE: u32 = 1 << 10;
-        const COPY_CLEAR: u32 = 1 << 11;
-        const COPY_TO_XFB: u32 = 1 << 14;
+/// BP 0x52: PE Copy Execute, with everything it needs captured out of the BP registers so that
+/// it can be run without access to the rest of GX.
+///
+/// Only EFB -> XFB copies (and the optional clear) are handled for now.
+/// TODO: no copy filter, gamma, or half-scale; vertical scaling is nearest-neighbor
+#[derive(Debug, Clone)]
+pub struct PeCopyJob {
+    cmd: u32,
+    src_x: usize,
+    src_y: usize,
+    width: usize,
+    height: usize,
+    dest: u32,
+    stride: usize,
+    y_step: usize,
+    clear_argb: u32,
+    clear_z: u32,
+}
+impl PeCopyJob {
+    const COPY_Y_SCALE: u32 = 1 << 10;
+    const COPY_CLEAR: u32 = 1 << 11;
+    const COPY_TO_XFB: u32 = 1 << 14;
 
-        let regs = &self.hlwd.gx.bp.regs;
+    pub fn new(regs: &[u32; 0x100], cmd: u32) -> Self {
         let src_x = (regs[0x49] & 0x3ff) as usize;
         let src_y = ((regs[0x49] >> 10) & 0x3ff) as usize;
         let width = ((regs[0x4a] & 0x3ff) + 1) as usize;
@@ -653,7 +708,7 @@ impl Bus {
         // Source lines per destination line, 8.8 fixed point.  The SDK
         // writes (256 / vscale) here, and sets copy command bit 10 only when
         // that isn't 256; the scale is ignored otherwise.
-        let y_step = match (cmd & COPY_Y_SCALE != 0, regs[0x4e] & 0x1ff) {
+        let y_step = match (cmd & Self::COPY_Y_SCALE != 0, regs[0x4e] & 0x1ff) {
             (true, s) if s != 0 => s as usize,
             _ => 0x100,
         };
@@ -664,8 +719,17 @@ impl Bus {
         let clear_z = regs[0x51] & 0x00ff_ffff;
 
         debug!(target: "PE", "Copy Execute {cmd:06x}: src ({src_x},{src_y}) {width}x{height} -> {dest:08x} stride {stride:x}");
+        Self { cmd, src_x, src_y, width, height, dest, stride, y_step, clear_argb, clear_z }
+    }
 
-        if cmd & COPY_TO_XFB != 0 {
+    /// Do the EFB side of the copy: convert the source to YUV422 lines, and perform the optional
+    /// clear.  Returns the lines to be written out to the XFB.
+    pub fn render(&self, efb: &efb::Efb) -> Vec<Vec<u8>> {
+        let Self { cmd, src_x, src_y, width, height, y_step, .. } = *self;
+        let mut out = Vec::new();
+        let mut planes = efb.lock();
+
+        if cmd & Self::COPY_TO_XFB != 0 {
             // Same line count as the SDK's __GXGetNumXfbLines
             let mut dst_lines = (height - 1) * 0x100 / y_step + 1;
             if y_step > 0x80 && y_step < 0x100 {
@@ -683,8 +747,7 @@ impl Bus {
             // YUV422 packs two pixels per 4 bytes
             let pairs = width / 2;
             let mut line = vec![0u8; pairs * 4];
-            let efb = &self.hlwd.gx.efb;
-            let mut out = Vec::with_capacity(dst_lines);
+            out.reserve(dst_lines);
 
             for dy in 0..dst_lines {
                 let sy = src_y + dy * y_step / 0x100;
@@ -697,8 +760,8 @@ impl Bus {
                     if x0 + 1 >= efb::EFB_WIDTH {
                         break;
                     }
-                    let (y0, cb0, cr0) = argb_to_ycbcr(efb.pixel(x0, sy));
-                    let (y1, cb1, cr1) = argb_to_ycbcr(efb.pixel(x0 + 1, sy));
+                    let (y0, cb0, cr0) = argb_to_ycbcr(planes.pixel(x0, sy));
+                    let (y1, cb1, cr1) = argb_to_ycbcr(planes.pixel(x0 + 1, sy));
                     line[p * 4]     = y0.round().clamp(0.0, 255.0) as u8;
                     line[p * 4 + 1] = ((cb0 + cb1) / 2.0).round().clamp(0.0, 255.0) as u8;
                     line[p * 4 + 2] = y1.round().clamp(0.0, 255.0) as u8;
@@ -706,16 +769,22 @@ impl Bus {
                 }
                 out.push(line.clone());
             }
-
-            for (i, l) in out.iter().enumerate() {
-                self.dma_write(Requester::Soc, dest.wrapping_add((i * stride) as u32), l)?;
-            }
         } else {
             debug!(target: "PE", "EFB -> texture copy not implemented");
         }
 
-        if cmd & COPY_CLEAR != 0 {
-            self.hlwd.gx.efb.clear_rect(src_x, src_y, width, height, clear_argb, clear_z);
+        if cmd & Self::COPY_CLEAR != 0 {
+            planes.clear_rect(src_x, src_y, width, height, self.clear_argb, self.clear_z);
+        }
+        out
+    }
+}
+
+impl Bus {
+    /// Write the lines produced by `PeCopyJob::render` out to memory
+    pub fn gx_pe_copy_write(&mut self, job: &PeCopyJob, lines: &[Vec<u8>]) -> anyhow::Result<()> {
+        for (i, l) in lines.iter().enumerate() {
+            self.dma_write(Requester::Soc, job.dest.wrapping_add((i * job.stride) as u32), l)?;
         }
         Ok(())
     }

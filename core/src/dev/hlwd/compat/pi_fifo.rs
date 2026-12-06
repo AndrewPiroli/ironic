@@ -53,7 +53,11 @@ impl Bus {
             gx.cp.fifo_rw_distance = gx.cp.fifo_rw_distance.wrapping_add(32);
 
             // The CP is enabled: consume whatever is now available
-            self.gx_process_fifo()?;
+            if self.hlwd.gx.signal.attached() {
+                self.hlwd.gx.signal.notify();
+            } else {
+                self.gx_process_fifo()?;
+            }
         }
 
         Ok(())

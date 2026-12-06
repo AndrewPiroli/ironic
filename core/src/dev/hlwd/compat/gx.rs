@@ -4,7 +4,15 @@ pub mod bp;
 pub mod xf;
 pub mod efb;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{Builder, JoinHandle};
+
 use anyhow::bail;
+use log::error;
+use parking_lot::{Condvar, Mutex, RwLock};
+
+use crate::bus::Bus;
 
 use crate::bus::mmio::*;
 use crate::bus::prim::*;
@@ -15,6 +23,38 @@ use pe::PixelEngine;
 use bp::BlittingProcessor;
 use xf::TransformUnit;
 use efb::Efb;
+use cp::GxStep;
+
+/// Max commands the worker runs per hold of the Bus lock, so the CPU doesn't get starved out by
+/// a long run of cheap commands
+const GX_WORKER_BATCH: usize = 64;
+
+/// Wakes the GX worker thread up when there's new FIFO data
+#[derive(Default, Debug)]
+pub struct GxSignal {
+    pending: Mutex<bool>,
+    cv: Condvar,
+    attached: AtomicBool,
+}
+impl GxSignal {
+    /// Whether a worker thread is running and will take care of the FIFO
+    pub fn attached(&self) -> bool {
+        self.attached.load(Ordering::Acquire)
+    }
+
+    pub fn notify(&self) {
+        *self.pending.lock() = true;
+        self.cv.notify_one();
+    }
+
+    fn wait(&self) {
+        let mut pending = self.pending.lock();
+        while !*pending {
+            self.cv.wait(&mut pending);
+        }
+        *pending = false;
+    }
+}
 
 /// Legacy GX GPU
 /// XXX: double-check these descriptions, to the best I can tell
@@ -38,6 +78,64 @@ pub struct GX {
     pub bp: BlittingProcessor,
     pub xf: TransformUnit,
     pub efb: Efb,
+    pub signal: Arc<GxSignal>,
+}
+
+impl GX {
+    /// Return to power-on state.  The worker's signal and the EFB's lock are shared with threads
+    /// outside the Bus, which hold on to them across a reset, so those keep their identity.
+    pub fn reset(&mut self) {
+        let signal = self.signal.clone();
+        self.efb.reset();
+        *self = GX { signal, efb: self.efb.handle(), ..Default::default() };
+    }
+
+    /// Start the thread that executes the GX FIFO.
+    ///
+    /// GX commands can take a very long time to execute, so once this is running the CPU thread
+    /// only appends to the FIFO and kicks the worker, instead of stalling on the whole Bus until
+    /// the commands are done.  Without it, the FIFO is drained synchronously.
+    pub fn spawn_worker(bus: Arc<RwLock<Bus>>) -> std::io::Result<JoinHandle<()>> {
+        let (signal, efb) = {
+            let bus = bus.read();
+            (bus.hlwd.gx.signal.clone(), bus.hlwd.gx.efb.handle())
+        };
+        signal.attached.store(true, Ordering::Release);
+
+        Builder::new().name("GxThread".to_owned()).spawn(move || {
+            loop {
+                signal.wait();
+                if let Err(e) = Self::drain(&bus, &efb) {
+                    // Same as before this ran on its own thread: an unknown/bad command is fatal
+                    // to GX.  Don't spin on it, just stop executing anything.
+                    error!(target: "CP", "GX worker died: {e:?}");
+                    signal.attached.store(false, Ordering::Release);
+                    return;
+                }
+            }
+        })
+    }
+
+    fn drain(bus: &RwLock<Bus>, efb: &Efb) -> anyhow::Result<()> {
+        loop {
+            let mut guard = bus.write();
+            for _ in 0..GX_WORKER_BATCH {
+                match guard.gx_step(true)? {
+                    GxStep::Idle => return Ok(()),
+                    GxStep::Done => {},
+                    GxStep::PeCopy { job, consumed } => {
+                        // The slow part: don't hold up the rest of the system while it runs
+                        drop(guard);
+                        let lines = job.render(efb);
+                        guard = bus.write();
+                        guard.gx_pe_copy_write(&job, &lines)?;
+                        guard.gx_consume(consumed);
+                        break;
+                    },
+                }
+            }
+        }
+    }
 }
 
 impl MmioDeviceMultiWidth for GX {

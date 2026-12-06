@@ -5,6 +5,8 @@
 #![allow(dead_code)]
 use ironic_core::bus::{Bus, SystemMemories};
 use ironic_core::bus::prim::{Device, Requester};
+use ironic_core::bus::decode::decode_efb_addr;
+use ironic_core::dev::hlwd::compat::gx::efb::Efb;
 use ironic_core::dev::hlwd::irq::*;
 use std::sync::Arc;
 use parking_lot::RwLock;
@@ -22,6 +24,9 @@ pub(crate) mod bindings {
 static mut LIBPPCEMU_BUS: *mut RwLock<Bus> = core::ptr::dangling_mut();
 #[thread_local]
 static mut LIBPPCEMU_MEMORIES: *const SystemMemories = core::ptr::dangling();
+// Same idea for the EFB: another handle onto its own lock (see decode_efb_addr).  Owned by a Box.
+#[thread_local]
+static mut LIBPPCEMU_EFB: *const Efb = core::ptr::null();
 #[thread_local]
 static mut TLS_INIT: bool = false;
 
@@ -135,6 +140,27 @@ unsafe fn try_ram_fast_path(addr: u32, len: core::ffi::c_uint, data: *mut core::
     true
 }
 
+/// Same as `try_ram_fast_path`, but for 32-bit accesses to the EFB window, which is all the
+/// hardware supports.  Anything else falls back to the Bus-locked path.
+unsafe fn try_efb_fast_path(addr: u32, len: core::ffi::c_uint, data: *mut core::ffi::c_void, is_write: bool) -> bool {
+    if len != 4 { return false; }
+    let Some(handle) = decode_efb_addr(addr) else { return false; };
+    let off = (addr & handle.mask) as usize;
+    let efb = unsafe { &*LIBPPCEMU_EFB };
+
+    unsafe {
+        if is_write {
+            let mut raw = [0u8; 4];
+            (data as *const u8).copy_to_nonoverlapping(raw.as_mut_ptr(), 4);
+            efb.write_word(off, u32::from_be_bytes(raw));
+        } else {
+            let val = efb.read_word(off);
+            (data as *mut u8).copy_from_nonoverlapping(val.to_be_bytes().as_ptr(), 4);
+        }
+    }
+    true
+}
+
 unsafe extern "C" fn bus_hook(
     _emu: *mut bindings::ppcemu_state,
     addr: u32,
@@ -169,6 +195,9 @@ unsafe extern "C" fn bus_hook(
         }
 
         if try_ram_fast_path(addr, len, data, is_write) {
+            return;
+        }
+        if try_efb_fast_path(addr, len, data, is_write) {
             return;
         }
 
@@ -305,7 +334,11 @@ impl PpcEmu {
         use bindings::*;
         let temp = bus.clone();
         LIBPPCEMU_BUS = Arc::into_raw(temp) as *mut RwLock<Bus>;
-        let memories = bus.read().memories.clone();
+        let (memories, efb) = {
+            let b = bus.read();
+            (b.memories.clone(), b.hlwd.gx.efb.handle())
+        };
+        LIBPPCEMU_EFB = Box::into_raw(Box::new(efb));
         LIBPPCEMU_MEMORIES = Arc::into_raw(memories);
         TLS_INIT = true;
         let state = ppcemu_init(ppcemu_cpu_model_PPCEMU_CPU_MODEL_BROADWAY, Some(bus_hook), 243000, 3);
@@ -397,6 +430,8 @@ impl Drop for PpcEmu {
             LIBPPCEMU_BUS = core::ptr::null_mut();
             drop(Arc::from_raw(LIBPPCEMU_MEMORIES));
             LIBPPCEMU_MEMORIES = core::ptr::dangling();
+            drop(Box::from_raw(LIBPPCEMU_EFB as *mut Efb));
+            LIBPPCEMU_EFB = core::ptr::null();
         }
     }}
 }
