@@ -7,6 +7,7 @@ use crate::bus::mmio::*;
 use crate::bus::task::*;
 
 use super::bp::BpEvent;
+use super::efb;
 
 /// GX Command Processor (CP)
 ///
@@ -439,6 +440,9 @@ impl Bus {
                                 Some(BpEvent::PeFinish) => {
                                     self.hlwd.gx.pe.request_finish_irq();
                                 },
+                                Some(BpEvent::PeCopy(val)) => {
+                                    self.gx_pe_copy(val)?;
+                                },
                                 None => {},
                             }
                         },
@@ -622,5 +626,111 @@ impl MmioDeviceMultiWidth for CommandProcessor {
         }
         self.update_breakpoint_latch();
         Ok(None)
+    }
+}
+
+/// Convert an ARGB EFB pixel to broadcast-level YCbCr.  This is the exact inverse of VI's
+/// `ycbcr_to_rgb`, which the XFB dump uses to display it.  Values are left unrounded so chroma can
+/// be averaged across a pixel pair.
+fn argb_to_ycbcr(argb: u32) -> (f64, f64, f64) {
+    let (r, g, b) = (((argb >> 16) & 0xff) as f64, ((argb >> 8) & 0xff) as f64, (argb & 0xff) as f64);
+    // ycbcr_to_rgb derives G from Y, Cb and Cr, so solve for full-range Y from G first, then
+    // recover the chroma from R and B.
+    let a = 0.698 / 1.371;
+    let c = 0.336 / 1.732;
+    let y_full = (g + a * r + c * b) / (1.0 + a + c);
+    (
+        y_full * 219.0 / 255.0 + 16.0,
+        (b - y_full) / 1.732 + 128.0,
+        (r - y_full) / 1.371 + 128.0,
+    )
+}
+
+impl Bus {
+    /// BP 0x52: PE Copy Execute
+    ///
+    /// Only EFB -> XFB copies (and the optional clear) are handled for now.
+    /// TODO: no copy filter, gamma, or half-scale; vertical scaling is nearest-neighbor
+    fn gx_pe_copy(&mut self, cmd: u32) -> anyhow::Result<()> {
+        const COPY_Y_SCALE: u32 = 1 << 10;
+        const COPY_CLEAR: u32 = 1 << 11;
+        const COPY_TO_XFB: u32 = 1 << 14;
+
+        let regs = &self.hlwd.gx.bp.regs;
+        let src_x = (regs[0x49] & 0x3ff) as usize;
+        let src_y = ((regs[0x49] >> 10) & 0x3ff) as usize;
+        let width = ((regs[0x4a] & 0x3ff) + 1) as usize;
+        let height = (((regs[0x4a] >> 10) & 0x3ff) + 1) as usize;
+        let dest = (regs[0x4b] & 0x00ff_ffff) << 5;
+        let stride = ((regs[0x4d] & 0x3ff) as usize) << 5;
+
+        // Source lines per destination line, 8.8 fixed point.  The SDK
+        // writes (256 / vscale) here, and sets copy command bit 10 only when
+        // that isn't 256; the scale is ignored otherwise.
+        let y_step = match (cmd & COPY_Y_SCALE != 0, regs[0x4e] & 0x1ff) {
+            (true, s) if s != 0 => s as usize,
+            _ => 0x100,
+        };
+        let clear_argb = ((regs[0x4f] >> 8) & 0xff) << 24
+            | (regs[0x4f] & 0xff) << 16
+            | (regs[0x50] >> 8 & 0xff) << 8
+            | (regs[0x50] & 0xff);
+        let clear_z = regs[0x51] & 0x00ff_ffff;
+
+        debug!(target: "PE", "Copy Execute {cmd:06x}: src ({src_x},{src_y}) {width}x{height} -> {dest:08x} stride {stride:x}");
+
+        if cmd & COPY_TO_XFB != 0 {
+            // Same line count as the SDK's __GXGetNumXfbLines
+            let mut dst_lines = (height - 1) * 0x100 / y_step + 1;
+            if y_step > 0x80 && y_step < 0x100 {
+                let mut odd = y_step;
+                while odd % 2 == 0 {
+                    odd /= 2;
+                }
+                if height % odd == 0 {
+                    dst_lines += 1;
+                }
+            }
+
+            dst_lines = dst_lines.min(0x400);
+
+            // YUV422 packs two pixels per 4 bytes
+            let pairs = width / 2;
+            let mut line = vec![0u8; pairs * 4];
+            let efb = &self.hlwd.gx.efb;
+            let mut out = Vec::with_capacity(dst_lines);
+
+            for dy in 0..dst_lines {
+                let sy = src_y + dy * y_step / 0x100;
+                if sy >= efb::EFB_HEIGHT {
+                    break;
+                }
+
+                for p in 0..pairs {
+                    let x0 = src_x + p * 2;
+                    if x0 + 1 >= efb::EFB_WIDTH {
+                        break;
+                    }
+                    let (y0, cb0, cr0) = argb_to_ycbcr(efb.pixel(x0, sy));
+                    let (y1, cb1, cr1) = argb_to_ycbcr(efb.pixel(x0 + 1, sy));
+                    line[p * 4]     = y0.round().clamp(0.0, 255.0) as u8;
+                    line[p * 4 + 1] = ((cb0 + cb1) / 2.0).round().clamp(0.0, 255.0) as u8;
+                    line[p * 4 + 2] = y1.round().clamp(0.0, 255.0) as u8;
+                    line[p * 4 + 3] = ((cr0 + cr1) / 2.0).round().clamp(0.0, 255.0) as u8;
+                }
+                out.push(line.clone());
+            }
+
+            for (i, l) in out.iter().enumerate() {
+                self.dma_write(Requester::Soc, dest.wrapping_add((i * stride) as u32), l)?;
+            }
+        } else {
+            debug!(target: "PE", "EFB -> texture copy not implemented");
+        }
+
+        if cmd & COPY_CLEAR != 0 {
+            self.hlwd.gx.efb.clear_rect(src_x, src_y, width, height, clear_argb, clear_z);
+        }
+        Ok(())
     }
 }

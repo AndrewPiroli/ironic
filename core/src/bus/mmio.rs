@@ -144,6 +144,7 @@ impl Bus {
             (BusWidth::W, Hlwd)  => self.hlwd.read(access, off),
             (BusWidth::W, Ahb)   => self.hlwd.ahb.read(access, off),
             (BusWidth::W, Gx)    => self.hlwd.gx.read32(access, off),
+            (BusWidth::W, Efb)   => self.hlwd.gx.efb.read(access, off),
             (BusWidth::W, Vi)    => self.hlwd.vi.read32(access, off),
             (BusWidth::W, Pi)    => self.hlwd.pi.read(access, off),
             (BusWidth::W, Dsp)   => self.hlwd.dsp.read32(access, off),
@@ -186,6 +187,7 @@ impl Bus {
 
             (Word(val), Hlwd)  => self.hlwd.write(access, off, val),
             (Word(val), Gx)    => self.hlwd.gx.write32(access, off, val),
+            (Word(val), Efb)   => self.hlwd.gx.efb.write(access, off, val),
             (Word(val), Vi)    => self.hlwd.vi.write32(access, off, val),
             (Word(val), Pi)    => self.hlwd.pi.write(access, off, val),
             (Word(val), Dsp)   => self.hlwd.dsp.write32(access, off, val),

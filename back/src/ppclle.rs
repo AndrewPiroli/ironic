@@ -30,6 +30,7 @@ const EXI_VECTOR_TARGET_AHB: u32 = 0x0d806840;
 
 fn addr_in_valid_range(addr: u32) -> bool {
     (0x0000_0000..=0x01ff_ffff).contains(&addr)
+        || (0x0800_0000..=0x08ff_ffff).contains(&addr)
         || (0x0c00_0000..=0xdfff_ffff).contains(&addr)
         || (0x1000_0000..=0x13ff_ffff).contains(&addr)
 }
