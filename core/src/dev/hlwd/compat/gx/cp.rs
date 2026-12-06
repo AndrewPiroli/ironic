@@ -403,11 +403,24 @@ impl Bus {
 
                             // TODO: write [len] XF regs
                         }
-                        GxCpOpcode::LoadIndxA => debug!(target: "CP", "Load Indx A"),
-                        GxCpOpcode::LoadIndxB => debug!(target: "CP", "Load Indx B"),
-                        GxCpOpcode::LoadIndxC => debug!(target: "CP", "Load Indx C"),
-                        GxCpOpcode::LoadIndxD => debug!(target: "CP", "Load Indx D"),
-                        GxCpOpcode::CmdCallDl => debug!(target: "CP", "Call DL"),
+                        GxCpOpcode::LoadIndxA | GxCpOpcode::LoadIndxB | GxCpOpcode::LoadIndxC | GxCpOpcode::LoadIndxD => {
+                            debug!(target: "CP", "Load Indx {opc:?}");
+                            if self.hlwd.gx.cp.fifo_rw_distance < 5 {
+                                needed = 5 - self.hlwd.gx.cp.fifo_rw_distance;
+                                break 'opc_match;
+                            }
+                            // TODO: perform the indexed XF load
+                            consumed = 5;
+                        },
+                        GxCpOpcode::CmdCallDl => {
+                            debug!(target: "CP", "Call DL");
+                            if self.hlwd.gx.cp.fifo_rw_distance < 9 {
+                                needed = 9 - self.hlwd.gx.cp.fifo_rw_distance;
+                                break 'opc_match;
+                            }
+                            // TODO: execute the display list
+                            consumed = 9;
+                        },
                         GxCpOpcode::CmdUnknownMetrics => debug!(target: "CP", "Unknown Metrics"),
                         GxCpOpcode::CmdInvlVc => debug!(target: "CP", "Invalidate VC"),
                         GxCpOpcode::LoadBpReg => {
