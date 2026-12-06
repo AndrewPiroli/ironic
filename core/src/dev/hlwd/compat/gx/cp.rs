@@ -348,6 +348,16 @@ impl Bus {
         pi.fifo_base_start.wrapping_add(rel)
     }
 
+    /// Read a big-endian value of `n` bytes from the FIFO at `offset`,
+    /// byte-by-byte so that it correctly wraps at the FIFO end.
+    fn gx_fifo_read(&self, offset: u32, n: u32) -> anyhow::Result<u32> {
+        let mut val = 0u32;
+        for i in 0..n {
+            val = (val << 8) | self.read8(Requester::Soc, self.gx_fifo_addr(offset + i))? as u32;
+        }
+        Ok(val)
+    }
+
     pub fn gx_process_fifo(&mut self) -> anyhow::Result<()> {
         while self.hlwd.gx.cp.fifo_rw_distance != 0 {
             // We at least have an opcode, handle it
@@ -370,7 +380,7 @@ impl Bus {
                             consumed = 6;
 
                             let reg = self.read8(Requester::Soc, self.gx_fifo_addr(1))?;
-                            let data = self.read32(Requester::Soc, self.gx_fifo_addr(2))?;
+                            let data = self.gx_fifo_read(2, 4)?;
                             debug!(target: "CP", " -> reg = {reg:02x}, data = {data:08x}");
                             self.hlwd.gx.cp.write_reg(reg, data);
                         },
@@ -381,14 +391,14 @@ impl Bus {
                                 break 'opc_match;
                             }
 
-                            let len: u32 = self.read16(Requester::Soc, self.gx_fifo_addr(1))? as u32 + 1;
+                            let len: u32 = self.gx_fifo_read(1, 2)? as u32 + 1;
                             if self.hlwd.gx.cp.fifo_rw_distance < 1 + 2 + 2 + (4 * len) {
                                 needed = (1 + 2 + 2 + (4 * len)) - self.hlwd.gx.cp.fifo_rw_distance;
                                 break 'opc_match;
                             }
 
                             consumed = 1 + 2 + 2 + (4 * len);
-                            let addr = self.read16(Requester::Soc, self.gx_fifo_addr(3))?;
+                            let addr = self.gx_fifo_read(3, 2)?;
                             debug!(target: "CP", " -> len = {len}, addr = {addr:04x}");
 
                             // TODO: write [len] XF regs
@@ -408,7 +418,7 @@ impl Bus {
                             }
                             consumed = 5;
 
-                            let operand = self.read32(Requester::Soc, self.gx_fifo_addr(1))?;
+                            let operand = self.gx_fifo_read(1, 4)?;
                             let reg = ((operand & 0xff00_0000) >> 24) as u8;
                             let data = operand & 0x00ff_ffff;
                             debug!(target: "CP", " -> reg = {reg:02x}, data = {data:06x}");
@@ -432,7 +442,7 @@ impl Bus {
                                     break 'opc_match;
                                 }
 
-                                let num_vtx = self.read16(Requester::Soc, self.gx_fifo_addr(1))? as u32;
+                                let num_vtx = self.gx_fifo_read(1, 2)? as u32;
 
                                 let prim_type = match GxPrimType::try_from(prim_type_raw) {
                                     Ok(prim_type) => prim_type,
