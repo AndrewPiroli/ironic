@@ -27,6 +27,9 @@ pub enum BusTask {
     // SD Host Controller
     SDHC(SdhcSlot, SDHCTask),
 
+    /// A DSP ARAM DMA; only moves data when ARAM emulation is enabled.
+    AramDma { to_main: bool, aram: u32, main: u32, len: u32 },
+
     /// A completed 32-byte burst from the PI FIFO.
     PiFifo([u8; 32]),
 
@@ -35,6 +38,9 @@ pub enum BusTask {
     /// DI's DISR was written to (status W1C and/or mask bits) - recompute
     /// whether its PI line should still be asserted.
     DiIrqSync,
+
+    /// SI COMCSR written to, recompute PI line
+    SiIrqSync,
 }
 
 /// An entry kept by the [Bus], representing some task to-be-completed.

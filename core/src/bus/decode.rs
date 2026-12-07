@@ -41,6 +41,7 @@ decl_io_handle!(AHB_HANDLE, Ahb,    0x0000_3fff);
 decl_io_handle!(MI_HANDLE, Mi,      0x0000_01ff);
 decl_io_handle!(DDR_HANDLE, Ddr,    0x0000_01ff);
 decl_io_handle!(GX_HANDLE, Gx,      0x0000_1fff);
+decl_io_handle!(EFB_HANDLE, Efb,    0x00ff_ffff);
 decl_io_handle!(VI_HANDLE, Vi,      0x0000_00ff);
 decl_io_handle!(PI_HANDLE, Pi,      0x0000_00ff);
 decl_io_handle!(DSP_HANDLE, Dsp,    0x0000_01ff);
@@ -71,6 +72,8 @@ impl Bus {
             0x0d06 | 0x0d86 => Some(OHCI1_HANDLE),
             0x0d07 | 0x0d87 => Some(SDHC0_HANDLE),
             0x0d08 | 0x0d88 => Some(SDHC1_HANDLE),
+
+            0x0800..=0x08ff => Some(EFB_HANDLE),
 
             0x0c00 | 0x0d00 |
             0x0d80 | 0x0d8b => self.resolve_hlwd(addr),

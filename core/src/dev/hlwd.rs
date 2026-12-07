@@ -561,6 +561,18 @@ impl Bus {
             self.hlwd.gx.cp.irq_pending(),
         );
 
+        // Handle DSP IRQs (AIINT/ARINT/DSPINT, cascaded into a single PI line)
+        self.hlwd.pi.set_level(
+            compat::pi::FlipperIrq::Dsp,
+            self.hlwd.dsp.irq_pending(),
+        );
+
+        // Handle Audio Interface IRQs (AISCNT reaching its interrupt-timing target)
+        self.hlwd.pi.set_level(
+            compat::pi::FlipperIrq::Ai,
+            self.hlwd.ai.irq_pending(),
+        );
+
         if self.hlwd.task.is_some() {
             match self.hlwd.task.unwrap() {
                 HlwdTask::GpioOutput(val) => self.hlwd.gpio.handle_output(val)?,

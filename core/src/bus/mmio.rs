@@ -144,6 +144,7 @@ impl Bus {
             (BusWidth::W, Hlwd)  => self.hlwd.read(access, off),
             (BusWidth::W, Ahb)   => self.hlwd.ahb.read(access, off),
             (BusWidth::W, Gx)    => self.hlwd.gx.read32(access, off),
+            (BusWidth::W, Efb)   => self.hlwd.gx.efb.read(access, off),
             (BusWidth::W, Vi)    => self.hlwd.vi.read32(access, off),
             (BusWidth::W, Pi)    => self.hlwd.pi.read(access, off),
             (BusWidth::W, Dsp)   => self.hlwd.dsp.read32(access, off),
@@ -186,6 +187,7 @@ impl Bus {
 
             (Word(val), Hlwd)  => self.hlwd.write(access, off, val),
             (Word(val), Gx)    => self.hlwd.gx.write32(access, off, val),
+            (Word(val), Efb)   => self.hlwd.gx.efb.write(access, off, val),
             (Word(val), Vi)    => self.hlwd.vi.write32(access, off, val),
             (Word(val), Pi)    => self.hlwd.pi.write(access, off, val),
             (Word(val), Dsp)   => self.hlwd.dsp.write32(access, off, val),
@@ -239,6 +241,7 @@ impl Bus {
                     BusTask::Nand(x) => self.handle_task_nand(x)?,
                     BusTask::Aes(x) => self.handle_task_aes(x)?,
                     BusTask::Sha(x) => self.handle_task_sha(x)?,
+                    BusTask::AramDma { to_main, aram, main, len } => self.handle_task_aram_dma(to_main, aram, main, len)?,
                     BusTask::Mi{kind, data} => self.handle_task_mi(access, kind, data)?,
                     BusTask::SetRomDisabled(x) => self.rom_disabled = x,
                     BusTask::SetMirrorEnabled(x) => self.mirror_enabled = x,
@@ -246,6 +249,7 @@ impl Bus {
                     BusTask::PiFifo(burst) => self.handle_task_pi_fifo(burst)?,
                     BusTask::Di { error, dma } => self.handle_task_di(error, dma)?,
                     BusTask::DiIrqSync => self.handle_task_di_irq_sync(),
+                    BusTask::SiIrqSync => self.handle_task_si_irq_sync(),
                 }
             } else {
                 idx += 1;

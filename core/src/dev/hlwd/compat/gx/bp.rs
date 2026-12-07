@@ -9,6 +9,8 @@
 pub enum BpEvent {
     // Fire the PE Finish IRQ
     PeFinish,
+    // Execute an EFB copy, with the raw PE Copy Execute (0x52) value
+    PeCopy(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +31,9 @@ impl BlittingProcessor {
         self.regs[addr as usize] = val;
         if addr == 0x45 && (val & 2) == 2 {
             return Some(BpEvent::PeFinish);
+        }
+        if addr == 0x52 {
+            return Some(BpEvent::PeCopy(val));
         }
         None
     }

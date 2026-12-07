@@ -70,3 +70,48 @@ impl Bus {
     }
 }
 
+
+/// ARAM is 16MiB, emulated by the lowest 16MiB of MEM2.
+const ARAM_SIZE: u32 = 0x0100_0000;
+/// DDR_SEQ_ARAM, a DDR sequencer register.  MIOS writes 0xe then 0xf to it when entering GC mode.
+const DDR_SEQ_ARAM: usize = 0x49;
+
+impl Bus {
+    pub fn aram_emul_enabled(&self) -> bool {
+        // TODO: this is a complete guess, Wiibrew doesn't document what this does, and I didn't
+        // check it on hardware.  MEM_ARAM_EMUL isn't it though (neither BC nor MIOS ever write it),
+        // and this is the only other ARAM-related thing I could find that something (in this case
+        // MIOS) in the GC-mode boot chain actually writes, that the normal one doesn't.
+        self.hlwd.ddr.seq_reg[DDR_SEQ_ARAM] & 1 != 0
+    }
+
+    pub fn handle_task_aram_dma(&mut self, to_main: bool, aram: u32, main: u32, len: u32) -> anyhow::Result<()> {
+        if !self.aram_emul_enabled() {
+            return Ok(());
+        }
+
+        let mut aram = aram & (ARAM_SIZE - 1);
+        let mut main = main & 0x1fff_ffff;
+        let mut left = len;
+        let mut buf = Vec::new();
+
+        while left != 0 {
+            // ARAM wraps around at its end
+            let chunk = left.min(ARAM_SIZE - aram);
+            buf.resize(chunk as usize, 0);
+            let aram_addr = crate::dev::MEM2_BASE + aram;
+            if to_main {
+                self.dma_read(Requester::Soc, aram_addr, &mut buf)?;
+                self.dma_write(Requester::Soc, main, &buf)?;
+            }
+            else {
+                self.dma_read(Requester::Soc, main, &mut buf)?;
+                self.dma_write(Requester::Soc, aram_addr, &buf)?;
+            }
+            aram = (aram + chunk) & (ARAM_SIZE - 1);
+            main += chunk;
+            left -= chunk;
+        }
+        Ok(())
+    }
+}

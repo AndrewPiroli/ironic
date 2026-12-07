@@ -30,6 +30,7 @@ const EXI_VECTOR_TARGET_AHB: u32 = 0x0d806840;
 
 fn addr_in_valid_range(addr: u32) -> bool {
     (0x0000_0000..=0x01ff_ffff).contains(&addr)
+        || (0x0800_0000..=0x08ff_ffff).contains(&addr)
         || (0x0c00_0000..=0xdfff_ffff).contains(&addr)
         || (0x1000_0000..=0x13ff_ffff).contains(&addr)
 }
@@ -372,6 +373,9 @@ impl Backend for PpcEmu {
                     bus.hlwd.gx.pe.tick(RESET_POLL_INTERVAL);
                     let pe_irq = bus.hlwd.gx.pe.finish_pending();
                     bus.hlwd.pi.set_level(ironic_core::dev::hlwd::compat::pi::FlipperIrq::PeFinish, pe_irq);
+                    bus.hlwd.dsp.tick(RESET_POLL_INTERVAL);
+                    let dsp_irq = bus.hlwd.dsp.irq_pending();
+                    bus.hlwd.pi.set_level(ironic_core::dev::hlwd::compat::pi::FlipperIrq::Dsp, dsp_irq);
                 }
 
                 {

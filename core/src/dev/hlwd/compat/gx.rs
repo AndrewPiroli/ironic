@@ -2,6 +2,7 @@ pub mod cp;
 pub mod pe;
 pub mod bp;
 pub mod xf;
+pub mod efb;
 
 use anyhow::bail;
 
@@ -13,6 +14,7 @@ use cp::CommandProcessor;
 use pe::PixelEngine;
 use bp::BlittingProcessor;
 use xf::TransformUnit;
+use efb::Efb;
 
 /// Legacy GX GPU
 /// XXX: double-check these descriptions, to the best I can tell
@@ -35,6 +37,7 @@ pub struct GX {
     pub pe: PixelEngine,
     pub bp: BlittingProcessor,
     pub xf: TransformUnit,
+    pub efb: Efb,
 }
 
 impl MmioDeviceMultiWidth for GX {

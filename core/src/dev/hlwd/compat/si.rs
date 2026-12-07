@@ -1,8 +1,15 @@
 use anyhow::bail;
 
+use crate::bus::Bus;
 use crate::bus::prim::*;
 use crate::bus::mmio::*;
 use crate::bus::task::*;
+use crate::dev::hlwd::compat::pi::FlipperIrq;
+
+/// COMCSR Transfer-Complete Interrupt status (W1C).
+const COMCSR_TCINT:    u32 = 0x8000_0000;
+/// COMCSR Transfer-Complete Interrupt Mask.
+const COMCSR_TCINTMSK: u32 = 0x4000_0000;
 
 /// Legacy Serial interface
 /// TODO: This is nowhere near accurrate, these registers all have real side effects.
@@ -36,6 +43,10 @@ impl SerialInterface {
             exilk: 0,
             iobuf: [0; 0x20],
         }
+    }
+
+    pub fn irq_pending(&self) -> bool {
+        self.comcsr & COMCSR_TCINT != 0 && self.comcsr & COMCSR_TCINTMSK != 0
     }
 }
 impl MmioDevice for SerialInterface {
@@ -82,6 +93,7 @@ impl MmioDevice for SerialInterface {
                 }
 
                 self.comcsr = new_val;
+                return Ok(Some(BusTask::SiIrqSync));
             }
             0x38 => {
                 let mut new_val = val;
@@ -99,5 +111,11 @@ impl MmioDevice for SerialInterface {
             _ => { bail!("SI write {val:08x} to undefined offset {off:x}"); },
         }
         Ok(None)
+    }
+}
+
+impl Bus {
+    pub fn handle_task_si_irq_sync(&mut self) {
+        self.hlwd.pi.set_level(FlipperIrq::Si, self.hlwd.si.irq_pending());
     }
 }

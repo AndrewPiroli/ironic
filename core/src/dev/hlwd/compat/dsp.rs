@@ -1,5 +1,6 @@
 use anyhow::bail;
-use log::info;
+use std::time::{Duration, Instant};
+use log::{debug, info};
 
 use crate::bus::prim::*;
 use crate::bus::mmio::*;
@@ -58,13 +59,43 @@ pub struct DigitalSignalProcessor {
     _dma_src_ptr: u32,
     _dma_dest_ptr: u32,
     halt: bool,
-    _reset: bool
+    _reset: bool,
+
+    boot_handshake_count: Option<u32>,
+
+    dspint_autoclear: Option<u32>,
+
+    /// When the currently playing AI DMA buffer finishes (raising AIINT and reloading)
+    aidma_deadline: Option<Instant>,
+
+    /// Instructions remaining until a started ARAM DMA raises ARINT
+    arint_delay: Option<u32>,
 }
 impl Default for DigitalSignalProcessor {
     fn default() -> Self {
         Self::new()
     }
 }
+
+// CSR bits
+const CSR_AIINT: u16 = 0x0008;
+const CSR_AIINTMSK: u16 = 0x0010;
+const CSR_ARINT: u16 = 0x0020;
+const CSR_ARINTMSK: u16 = 0x0040;
+const CSR_DSPINT: u16 = 0x0080;
+const CSR_DSPINTMSK: u16 = 0x0100;
+
+const DSPINT_AUTOCLEAR_DELAY: u32 = 64;
+
+/// Real ARAM DMAs take a while to finish, so ARINT must not be raised in the same instant the DMA
+/// is started.  Dolphin SDK relies on this to take time, else it breaks.
+const ARINT_DELAY: u32 = 8192;
+
+/// AI DMA control (offset 0x36): bit 15 = enable, low 15 bits = length in 32 byte blocks.
+const AIDMA_ENABLE: u16 = 0x8000;
+const AIDMA_LEN_MASK: u16 = 0x7fff;
+/// The DSP streams stereo 16-bit samples (4 bytes each) to the AI at 32 kHz.
+const AIDMA_BYTES_PER_SEC: u64 = 4 * 32000;
 
 impl DigitalSignalProcessor {
     pub fn new() -> Self {
@@ -81,7 +112,8 @@ impl DigitalSignalProcessor {
             unk_10: 0,
             ar_size: 0,
             unk_14: 0,
-            ar_mode: 0,
+            // SDK depends on bit0 to be set for something?
+            ar_mode: 0x0001,
             unk_18: 0,
             ar_refresh: 0,
             unk_1c: 0,
@@ -109,8 +141,77 @@ impl DigitalSignalProcessor {
             halt: false,
             _reset: false,
             _dma_dir: false,
+            boot_handshake_count: None,
             _dma_src_ptr: 0,
             _dma_dest_ptr: 0,
+            dspint_autoclear: None,
+            aidma_deadline: None,
+            arint_delay: None,
+        }
+    }
+
+    /// Latch the programmed ARAM DMA and hand it to the bus to carry out (it only actually
+    /// moves data if ARAM emulation is enabled in the memory controller).
+    fn start_aram_dma(&mut self) -> BusTask {
+        let to_main = self.ar_dma_size_h & 0x8000 != 0;
+        let aram = (self.ar_dma_araddr_h as u32) << 16 | self.ar_dma_araddr_l as u32;
+        let main = (self.ar_dma_mmaddr_h as u32) << 16 | self.ar_dma_mmaddr_l as u32;
+        let len = (((self.ar_dma_size_h & 0x03ff) as u32) << 16 | self.ar_dma_size_l as u32) & !0x1f;
+        if to_main {
+            info!(target: "DSP", "ARAM DMA operation: transfer from ARAM to Main Memory: {aram:x} (ARAM) to {main:x} (Main Memory), {len:x} bytes");
+        }
+        else {
+            info!(target: "DSP", "ARAM DMA operation: transfer from Main Memory to ARAM: {aram:x} (ARAM) from {main:x} (Main Memory), {len:x} bytes");
+        }
+
+        // TODO: once emulating timing, raise ARDMASTAT for a bit first
+        self.arint_delay = Some(ARINT_DELAY);
+        BusTask::AramDma { to_main, aram, main, len }
+    }
+
+    /// Collapse all IRQ causes into the single PI IRQ line
+    pub fn irq_pending(&self) -> bool {
+        let cs = self.control_status;
+        (cs & CSR_AIINT != 0 && cs & CSR_AIINTMSK != 0)
+            || (cs & CSR_ARINT != 0 && cs & CSR_ARINTMSK != 0)
+            || (cs & CSR_DSPINT != 0 && cs & CSR_DSPINTMSK != 0)
+    }
+
+    fn aidma_period(&self) -> Duration {
+        let bytes = (self.dma_control_length & AIDMA_LEN_MASK) as u64 * 32;
+        Duration::from_nanos(bytes * 1_000_000_000 / AIDMA_BYTES_PER_SEC)
+    }
+
+    pub fn tick(&mut self, instrs: u32) {
+        if let Some(remaining) = self.arint_delay {
+            if remaining <= instrs {
+                self.control_status |= CSR_ARINT;
+                self.arint_delay = None;
+            } else {
+                self.arint_delay = Some(remaining - instrs);
+            }
+        }
+        // AI DMA: each time a buffer finishes playing, raise AIINT and reload the same buffer,
+        // which is what drives AX's audio frame callback
+        if let Some(deadline) = self.aidma_deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                if self.dma_control_length & AIDMA_ENABLE != 0 {
+                    self.control_status |= CSR_AIINT;
+                    self.aidma_deadline = Some(now + self.aidma_period());
+                } else {
+                    self.aidma_deadline = None;
+                }
+            }
+        }
+
+        if let Some(remaining) = self.dspint_autoclear {
+            if remaining <= instrs {
+                self.control_status &= !CSR_DSPINT;
+                self.dspint_autoclear = None;
+            } else {
+                self.dspint_autoclear = Some(remaining - instrs);
+            }
         }
     }
 }
@@ -155,7 +256,14 @@ impl MmioDeviceMultiWidth for DigitalSignalProcessor {
             0x34 => self.unk_34,
             0x36 => self.dma_control_length,
             0x38 => self.unk_38,
-            0x3a => self.dma_bytes_left,
+            0x3a => match self.aidma_deadline {
+                Some(deadline) => {
+                    let period = self.aidma_period().as_nanos().max(1);
+                    let left = deadline.saturating_duration_since(Instant::now()).as_nanos().min(period);
+                    ((self.dma_control_length & AIDMA_LEN_MASK) as u128 * left / period) as u16
+                },
+                None => 0,
+            },
             _ => { bail!("DSP 16-bit read from undefined offset {off:x}"); },
         };
         Ok(BusPacket::Half(val))
@@ -178,9 +286,25 @@ impl MmioDeviceMultiWidth for DigitalSignalProcessor {
     fn write16(&mut self, _access: AccessContext, off: usize, val: u16) -> anyhow::Result<Option<BusTask>> {
         match off {
             0x00 => {
-                self.mailbox_in_h = val;
+                // Bit 15 means a CPU->DSP message is pending.  We don't run any real DSP firmware,
+                // yet, so pretend it's just consumed immediately
+                self.mailbox_in_h = val & 0x7fff;
                 if val & 0x8000 == 0 {
                     self.mailbox_out_h &= 0x7fff;
+                }
+
+                // Pretend to be the DSP ucode just enough to fool the SDK
+                // TODO: should probably just implement an actual DSP core emulator at some point
+                // before this gets too much more complicated
+                if let Some(count) = self.boot_handshake_count.as_mut() {
+                    *count += 1;
+                    if *count >= 10 {
+                        self.boot_handshake_count = None;
+                        self.mailbox_out_h = 0xdcd1;
+                        self.mailbox_out_l = 0x0000;
+                        self.control_status |= CSR_DSPINT;
+                        self.dspint_autoclear = Some(DSPINT_AUTOCLEAR_DELAY);
+                    }
                 }
             },
             0x02 => self.mailbox_in_l = val,
@@ -196,7 +320,7 @@ impl MmioDeviceMultiWidth for DigitalSignalProcessor {
             0x06 => self.mailbox_out_l = val,
             0x08 => self.unk_08 = val,
             0x0a => {
-                info!(target: "DSP", "CSR written with {val:x}");
+                debug!(target: "DSP", "CSR written with {val:x}");
                 // check RES bit
                 if val & 0x0001 == 0x0001 {
                     info!(target: "DSP", "DSP Reset");
@@ -211,22 +335,25 @@ impl MmioDeviceMultiWidth for DigitalSignalProcessor {
                 else if val & 0x0004 == 0x0000 && self.control_status & 0x0004 == 0x0004 {
                     info!(target: "DSP", "DSP Resumed");
                     self.halt = false;
-                    self.mailbox_out_h |= 0x8000;
+                    // Pretend to be the DSP ucode just enough to fool the SDK
+                    self.mailbox_out_h = 0x8071;
+                    self.mailbox_out_l = 0xfeed;
+                    self.boot_handshake_count = Some(0);
                 }
 
                 // sent interrupt bits
                 if val & 0x0008 == 0x0008 {
-                    info!(target: "DSP", "Clear AI Interrupt");
+                    debug!(target: "DSP", "Clear AI Interrupt");
                     self.control_status &= 0xfff7;
                 }
 
                 if val & 0x0020 == 0x0020 {
-                    info!(target: "DSP", "Clear ARAM Interrupt");
+                    debug!(target: "DSP", "Clear ARAM Interrupt");
                     self.control_status &= 0xffdf;
                 }
 
                 if val & 0x0080 == 0x0080 {
-                    info!(target: "DSP", "Clear DSP Interrupt");
+                    debug!(target: "DSP", "Clear DSP Interrupt");
                     self.control_status &= 0xff7f;
                 }
 
@@ -251,23 +378,25 @@ impl MmioDeviceMultiWidth for DigitalSignalProcessor {
             0x28 => self.ar_dma_size_h = val,
             0x2a => {
                 self.ar_dma_size_l = val;
-
-                if self.ar_dma_size_h & 0x8000 == 0x8000 {
-                    info!(target: "DSP", "ARAM DMA operation: transfer from ARAM to Main Memory: {:x} (ARAM) to {:x} (Main Memory)", (self.ar_dma_araddr_h as u32) << 16 | self.ar_dma_araddr_l as u32, (self.ar_dma_mmaddr_h as u32) << 16 | self.ar_dma_mmaddr_l as u32);
-                }
-                else {
-                    info!(target: "DSP", "ARAM DMA operation: transfer from Main Memory to ARAM: {:x} (ARAM) from {:x} (Main Memory)", (self.ar_dma_araddr_h as u32) << 16 | self.ar_dma_araddr_l as u32, (self.ar_dma_mmaddr_h as u32) << 16 | self.ar_dma_mmaddr_l as u32);
-                }
-
-                // TODO: once emulating timing, raise ARDMASTAT for a bit first
-                self.control_status |= 0x0020; // raise ARINT
+                return Ok(Some(self.start_aram_dma()));
             }
             0x2c => self.unk_2c = val,
             0x2e => self.unk_2e = val,
             0x30 => self.dma_start_addr_h = val,
             0x32 => self.dma_start_addr_l = val,
             0x34 => self.unk_34 = val,
-            0x36 => self.dma_control_length = val,
+            0x36 => {
+                let was_enabled = self.dma_control_length & AIDMA_ENABLE != 0;
+                self.dma_control_length = val;
+                if val & AIDMA_ENABLE != 0 && val & AIDMA_LEN_MASK != 0 {
+                    if !was_enabled || self.aidma_deadline.is_none() {
+                        info!(target: "DSP", "AI DMA started: addr={:04x}{:04x}, len={:x} blocks", self.dma_start_addr_h, self.dma_start_addr_l, val & AIDMA_LEN_MASK);
+                        self.aidma_deadline = Some(Instant::now() + self.aidma_period());
+                    }
+                } else {
+                    self.aidma_deadline = None;
+                }
+            },
             0x38 => self.unk_38 = val,
             0x3a => self.dma_bytes_left = val,
             _ => { bail!("DSP 16-bit write {val:04x} to undefined offset {off:x}"); },
@@ -295,16 +424,7 @@ impl MmioDeviceMultiWidth for DigitalSignalProcessor {
             0x28 => {
                 self.ar_dma_size_h = ((val & 0xffff0000) >> 16) as u16;
                 self.ar_dma_size_l = (val & 0x0000ffff) as u16;
-
-                if self.ar_dma_size_h & 0x8000 == 0x8000 {
-                    info!(target: "DSP", "ARAM DMA operation: transfer from ARAM to Main Memory: {:x} (ARAM) to {:x} (Main Memory)", (self.ar_dma_araddr_h as u32) << 16 | self.ar_dma_araddr_l as u32, (self.ar_dma_mmaddr_h as u32) << 16 | self.ar_dma_mmaddr_l as u32);
-                }
-                else {
-                    info!(target: "DSP", "ARAM DMA operation: transfer from Main Memory to ARAM: {:x} (ARAM) from {:x} (Main Memory)", (self.ar_dma_araddr_h as u32) << 16 | self.ar_dma_araddr_l as u32, (self.ar_dma_mmaddr_h as u32) << 16 | self.ar_dma_mmaddr_l as u32);
-                }
-
-                // TODO: once emulating timing, raise ARDMASTAT for a bit first
-                self.control_status |= 0x0020; // raise ARINT
+                return Ok(Some(self.start_aram_dma()));
             },
             0x30 => {
                 self.dma_start_addr_h = ((val & 0xffff0000) >> 16) as u16;

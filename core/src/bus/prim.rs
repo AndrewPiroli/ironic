@@ -80,6 +80,7 @@ pub enum IoDevice {
     Ahb, 
     Ddr,
     Gx,
+    Efb,
     Vi, 
     Pi, 
     Dsp,
