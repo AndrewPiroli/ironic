@@ -53,6 +53,8 @@ pub enum EXIChannelAction {
     None,
     ImmediateTransfer(EXITransferRequest),
     DmaTransfer,
+    // CS just went low
+    Deselect { channel: usize, cs: usize },
 }
 
 /// Container for the state associated with an EXI channel, determined by the
@@ -215,6 +217,7 @@ impl EXIChannel {
 
     pub fn write(&mut self, off: usize, val: u32) -> anyhow::Result<EXIChannelAction> {
         log::debug!(target: "EXI", "chn{} write {val:08x} at {off:08x}", self.idx);
+        let prev_cs = self.state.cs;
         match off {
             0x00 => self.write_csr(val),
             0x04 => self.mar = val,
@@ -225,6 +228,11 @@ impl EXIChannel {
         }
 
         self.update_state();
+
+        // Handle some CS going low
+        if off == 0x00 && let Some(cs) = prev_cs && self.state.cs != Some(cs) {
+            return Ok(EXIChannelAction::Deselect { channel: self.idx, cs });
+        }
 
         if !matches!(off, 0x00 | 0x0c) || !self.state.transfer {
             return Ok(EXIChannelAction::None);
@@ -274,7 +282,7 @@ impl EXInterface {
         let mut devices = std::array::from_fn(|_| std::array::from_fn(|_| EXIDeviceSlot::None));
 
         devices[0][0] = EXIDeviceSlot::MemoryCard(MemoryCardDevice);
-        devices[0][1] = EXIDeviceSlot::Rtc(RtcDevice);
+        devices[0][1] = EXIDeviceSlot::Rtc(RtcDevice::default());
         devices[2][0] = EXIDeviceSlot::SdGecko(SdGeckoDevice);
 
         // NOTE: The USB Gecko is not attached by default
@@ -318,6 +326,10 @@ impl EXInterface {
                 let result = self.devices[req.channel][req.cs].transfer_imm(req)?;
                 self.channels[req.channel].data = result;
                 self.channels[req.channel].set_transfer_complete();
+                Ok(())
+            },
+            EXIChannelAction::Deselect { channel, cs } => {
+                self.devices[channel][cs].on_deselect();
                 Ok(())
             }
         }

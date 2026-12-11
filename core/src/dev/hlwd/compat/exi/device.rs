@@ -81,4 +81,11 @@ impl EXIDeviceSlot {
             Self::SdGecko(dev) => dev.transfer_imm(req),
         }
     }
+
+    /// Notify the device that its CS has gone low
+    pub fn on_deselect(&mut self) {
+        if let Self::Rtc(dev) = self {
+            dev.on_deselect();
+        }
+    }
 }
