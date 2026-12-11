@@ -328,12 +328,6 @@ impl Backend for PpcEmu {
         thread::sleep(Duration::from_millis(100));
 
         unsafe {
-            // to work around libogc bugs
-            bindings::ppcemu_set_cache_mode(
-                self.state,
-                bindings::ppcemu_cache_mode_PPCEMU_CACHE_MODE_PERMISSIVE,
-            );
-
             // FIXME: RT turns out to be bad for DOL/RVL_SDK software since it calibrates against VI
             bindings::ppcemu_set_timing_mode(
                 self.state,
