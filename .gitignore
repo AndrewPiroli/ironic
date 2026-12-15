@@ -12,3 +12,16 @@ saved-writes
 perf.data
 perf.data.old
 *.log
+get*.sh
+*.elf
+*.dol
+*.app
+*.wad
+*.flash
+/cronic/libppcemu/
+/cronic/cronic
+/cronic/broadway-lle
+/cronic/compile.sh
+/pyronic/*.json
+.cargo/
+
