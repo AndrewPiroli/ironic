@@ -1,10 +1,5 @@
 use anyhow::bail;
 use log::{debug, info, warn};
-use parking_lot::RwLock;
-
-use std::sync::Arc;
-use std::thread::{self, Builder, JoinHandle};
-use std::time::{Duration, Instant};
 
 use crate::bus::Bus;
 use crate::bus::prim::*;
@@ -16,7 +11,6 @@ const DI_ENABLE: u32 = 1 << 28;
 const DI_VERTICAL_SHIFT: u32 = 16;
 const DI_VERTICAL_MASK: u32 = 0x03ff << DI_VERTICAL_SHIFT;
 const DI_HORIZONTAL_MASK: u32 = 0x03ff;
-const DI_WRITABLE_MASK: u32 = !DI_STATUS;
 
 /// Legacy Video Interface
 ///
@@ -56,8 +50,13 @@ pub struct VideoInterface {
     pub dpv: u16,
     /// current horizontal Position (of raster beam) (?)
     pub dph: u16,
-    /// Start of the frame currently being scheduled by the VI thread.
-    beam_epoch: Option<Instant>,
+    /// Video dot clock tick count for VI timing
+    dot_ticks: u64,
+    /// FIFO of DI register indices (0-3) detected as crossed by `fire_crossed()` but not
+    /// yet actually fired.
+    pending_di_queue: [usize; 4],
+    pending_di_head: usize,
+    pending_di_len: usize,
     /// Display Interrupt 0
     pub di0: u32,
     /// Display Interrupt 1
@@ -110,13 +109,12 @@ pub struct VideoInterface {
 
 #[derive(Debug, Clone, Copy)]
 struct DisplayInterrupt {
-    idx: usize,
     reg: u32,
 }
 
 impl DisplayInterrupt {
-    fn new(idx: usize, reg: u32) -> Self {
-        Self { idx, reg }
+    fn new(reg: u32) -> Self {
+        Self { reg }
     }
 
     fn enabled(self) -> bool {
@@ -131,59 +129,14 @@ impl DisplayInterrupt {
         self.reg & DI_HORIZONTAL_MASK
     }
 
-    fn frame_offset(self, frame_duration: Duration, frame_lines: u32) -> Duration {
+    fn position(self, frame_lines: u32) -> u64 {
         let line = self.vertical().min(frame_lines.saturating_sub(1));
         let dot = self.horizontal().min(1023);
-        let position = (line as u128 * 1024) + dot as u128;
-        let frame = frame_lines as u128 * 1024;
-        let nanos = frame_duration.as_nanos() * position / frame;
-        Duration::from_nanos(nanos as u64)
+        (line as u64 * 1024) + dot as u64
     }
 }
 
 impl VideoInterface {
-    pub fn spawn_irq_thread(bus: Arc<RwLock<Bus>>) -> std::io::Result<JoinHandle<()>> {
-        Builder::new().name("ViThread".to_owned()).spawn(move || {
-            loop {
-                let frame_start = Instant::now();
-                let (frame_duration, frame_lines, mut interrupts) = {
-                    let mut bus = bus.write();
-                    bus.hlwd.vi.beam_epoch = Some(frame_start);
-                    let frame_duration = bus.hlwd.vi.frame_duration();
-                    let frame_lines = bus.hlwd.vi.frame_lines();
-                    let interrupts = bus.hlwd.vi.display_interrupts();
-                    (frame_duration, frame_lines, interrupts)
-                };
-
-                interrupts.sort_by_key(|di| di.frame_offset(frame_duration, frame_lines));
-
-                for di in interrupts {
-                    let event_at = frame_start + di.frame_offset(frame_duration, frame_lines);
-                    if let Some(delay) = event_at.checked_duration_since(Instant::now()) {
-                        thread::sleep(delay);
-                    }
-
-                    let mut bus = bus.write();
-                    let hlwd = &mut bus.hlwd;
-                    if hlwd.vi.fire_display_interrupt(di.idx) {
-                        debug!(target: "VI", "Firing DI{}", di.idx);
-                    }
-                }
-
-                if let Some(delay) = (frame_start + frame_duration).checked_duration_since(Instant::now()) {
-                    thread::sleep(delay);
-                }
-            }
-        })
-    }
-
-    fn frame_duration(&self) -> Duration {
-        match (self.dcr & 0x0300) >> 8 {
-            1 => Duration::from_millis(20),
-            _ => Duration::from_millis(16),
-        }
-    }
-
     fn frame_lines(&self) -> u32 {
         match (self.dcr & 0x0300) >> 8 {
             1 => 625,
@@ -191,36 +144,109 @@ impl VideoInterface {
         }
     }
 
-    fn beam_position(&self) -> (u16, u16) {
-        let Some(frame_start) = self.beam_epoch else {
-            return (1, 1);
-        };
-
-        let frame_duration = self.frame_duration();
-        let frame_lines = self.frame_lines() as u128;
-        let dots_per_line = 1024_u128;
-        let frame_dots = frame_lines * dots_per_line;
-        let elapsed_nanos = Instant::now()
-            .saturating_duration_since(frame_start)
-            .as_nanos()
-            % frame_duration.as_nanos();
-        let position = elapsed_nanos * frame_dots / frame_duration.as_nanos();
-
-        // Both beam-position registers are one-based on the real VI.
-        let vertical = 1 + position / dots_per_line;
-        let horizontal = 1 + position % dots_per_line;
-        (vertical as u16, horizontal as u16)
+    fn frame_dots(&self) -> u64 {
+        self.frame_lines() as u64 * 1024
     }
 
-    fn display_interrupts(&self) -> Vec<DisplayInterrupt> {
-        [self.di0, self.di1, self.di2, self.di3]
-            .into_iter()
-            .enumerate()
-            .filter_map(|(idx, reg)| {
-                let intr = DisplayInterrupt::new(idx, reg);
-                if intr.enabled() { Some(intr) } else { None }
-            })
-            .collect()
+    /// Advance VI's clock by `dots` ticks and fire any display interrupts
+    /// whose target position gets crossed along the way.
+    pub fn step(&mut self, dots: u64) {
+        if dots == 0 {
+            return;
+        }
+
+        let frame_dots = self.frame_dots();
+        if frame_dots == 0 {
+            self.dot_ticks += dots;
+            return;
+        }
+
+        let old_ticks = self.dot_ticks;
+        let new_ticks = old_ticks + dots;
+        self.dot_ticks = new_ticks;
+
+        let old_frame = old_ticks / frame_dots;
+        let new_frame = new_ticks / frame_dots;
+
+        if new_frame == old_frame {
+            self.fire_crossed(old_ticks % frame_dots, new_ticks % frame_dots);
+        } else {
+            self.fire_crossed(old_ticks % frame_dots, frame_dots);
+            // Any frames fully skipped over in one step (only possible with a very large
+            // `dots`) still need every interrupt in them fired exactly once.
+            for _ in 0..(new_frame - old_frame - 1) {
+                self.fire_crossed(0, frame_dots);
+            }
+            self.fire_crossed(0, new_ticks % frame_dots);
+        }
+    }
+
+    fn fire_crossed(&mut self, from: u64, to: u64) {
+        let frame_lines = self.frame_lines();
+        for idx in 0..4 {
+            let reg = match idx {
+                0 => self.di0,
+                1 => self.di1,
+                2 => self.di2,
+                3 => self.di3,
+                _ => unreachable!(),
+            };
+            let di = DisplayInterrupt::new(reg);
+            if !di.enabled() {
+                continue;
+            }
+            let pos = di.position(frame_lines);
+            if pos >= from && pos < to {
+                self.enqueue_pending_di(idx);
+            }
+        }
+        if let Some(idx) = self.dequeue_pending_di() {
+            let reg = match idx {
+                0 => &mut self.di0,
+                1 => &mut self.di1,
+                2 => &mut self.di2,
+                3 => &mut self.di3,
+                _ => unreachable!(),
+            };
+            *reg |= DI_STATUS;
+            debug!(target: "VI", "Firing DI{}", idx);
+        }
+    }
+
+    /// Pushes `idx` onto `pending_di_queue` if it isn't already waiting in it. The queue
+    /// only ever holds up to 4 entries (one per DI register).
+    fn enqueue_pending_di(&mut self, idx: usize) {
+        if self.pending_di_queue[..self.pending_di_len].contains(&idx) {
+            return;
+        }
+        if self.pending_di_len < self.pending_di_queue.len() {
+            let slot = (self.pending_di_head + self.pending_di_len) % 4;
+            self.pending_di_queue[slot] = idx;
+            self.pending_di_len += 1;
+        }
+    }
+
+    fn dequeue_pending_di(&mut self) -> Option<usize> {
+        if self.pending_di_len == 0 {
+            return None;
+        }
+        let idx = self.pending_di_queue[self.pending_di_head];
+        self.pending_di_head = (self.pending_di_head + 1) % 4;
+        self.pending_di_len -= 1;
+        Some(idx)
+    }
+
+    fn beam_position(&self) -> (u16, u16) {
+        let frame_dots = self.frame_dots();
+        if frame_dots == 0 {
+            return (1, 1);
+        }
+        let position = self.dot_ticks % frame_dots;
+
+        // Both beam-position registers are one-based on the real VI.
+        let vertical = 1 + position / 1024;
+        let horizontal = 1 + position % 1024;
+        (vertical as u16, horizontal as u16)
     }
 
     pub fn irq_pending(&self) -> bool {
@@ -229,29 +255,13 @@ impl VideoInterface {
             .any(|reg| (reg & DI_STATUS) != 0 && (reg & DI_ENABLE) != 0)
     }
 
-    fn fire_display_interrupt(&mut self, idx: usize) -> bool {
-        let reg = match idx {
-            0 => &mut self.di0,
-            1 => &mut self.di1,
-            2 => &mut self.di2,
-            3 => &mut self.di3,
-            _ => return false,
-        };
-
-        let was_pending = (*reg & DI_STATUS) != 0;
-        let enabled = (*reg & DI_ENABLE) != 0;
-        *reg |= DI_STATUS;
-
-        enabled && !was_pending
-    }
-
     fn write_di_register(reg: &mut u32, val: u32) {
-        *reg = val & DI_WRITABLE_MASK;
+        *reg = val;
     }
 
     fn write_di_register_hi(reg: &mut u32, val: u16) {
         let hi = (val as u32) << 16;
-        *reg = (*reg & 0x0000ffff) | (hi & DI_WRITABLE_MASK);
+        *reg = (*reg & 0x0000ffff) | hi;
     }
 
     fn write_di_register_lo(reg: &mut u32, val: u16) {
@@ -393,6 +403,20 @@ impl MmioDeviceMultiWidth for VideoInterface {
     }
 
     fn write16(&mut self, _access: AccessContext, off: usize, val: u16) -> anyhow::Result<Option<BusTask>> {
+        if matches!(off, 0x30 | 0x32 | 0x34 | 0x36 | 0x38 | 0x3a | 0x3c | 0x3e) {
+            match off {
+                0x30 => Self::write_di_register_hi(&mut self.di0, val),
+                0x32 => Self::write_di_register_lo(&mut self.di0, val),
+                0x34 => Self::write_di_register_hi(&mut self.di1, val),
+                0x36 => Self::write_di_register_lo(&mut self.di1, val),
+                0x38 => Self::write_di_register_hi(&mut self.di2, val),
+                0x3a => Self::write_di_register_lo(&mut self.di2, val),
+                0x3c => Self::write_di_register_hi(&mut self.di3, val),
+                0x3e => Self::write_di_register_lo(&mut self.di3, val),
+                _ => unreachable!(),
+            }
+            return Ok(Some(BusTask::ViIrqSync));
+        }
         match off {
             0x00 => self.vtr = val,
             0x02 => {
@@ -430,14 +454,6 @@ impl MmioDeviceMultiWidth for VideoInterface {
             0x2a => { self.bfbr &= 0xffff0000; self.bfbr |= val as u32; },
             0x2c => warn!(target: "VI", "Writing to DPV makes no sense"),
             0x2e => warn!(target: "VI", "Writing to DPH makes no sense"),
-            0x30 => Self::write_di_register_hi(&mut self.di0, val),
-            0x32 => Self::write_di_register_lo(&mut self.di0, val),
-            0x34 => Self::write_di_register_hi(&mut self.di1, val),
-            0x36 => Self::write_di_register_lo(&mut self.di1, val),
-            0x38 => Self::write_di_register_hi(&mut self.di2, val),
-            0x3a => Self::write_di_register_lo(&mut self.di2, val),
-            0x3c => Self::write_di_register_hi(&mut self.di3, val),
-            0x3e => Self::write_di_register_lo(&mut self.di3, val),
             0x40 => { self.dl0 &= 0x0000ffff; self.dl0 |= (val as u32) << 16; },
             0x42 => { self.dl0 &= 0xffff0000; self.dl0 |= val as u32; },
             0x44 => { self.dl1 &= 0x0000ffff; self.dl1 |= (val as u32) << 16; },
@@ -485,6 +501,16 @@ impl MmioDeviceMultiWidth for VideoInterface {
     }
 
     fn write32(&mut self, _access: AccessContext, off: usize, val: u32) -> anyhow::Result<Option<BusTask>> {
+        if matches!(off, 0x30 | 0x34 | 0x38 | 0x3c) {
+            match off {
+                0x30 => Self::write_di_register(&mut self.di0, val),
+                0x34 => Self::write_di_register(&mut self.di1, val),
+                0x38 => Self::write_di_register(&mut self.di2, val),
+                0x3c => Self::write_di_register(&mut self.di3, val),
+                _ => unreachable!(),
+            }
+            return Ok(Some(BusTask::ViIrqSync));
+        }
         match off {
             0x00 => { self.vtr = (val >> 16) as u16; self.dcr = (val & 0xffff) as u16; },
             0x04 => self.htr0 = val,
@@ -498,10 +524,6 @@ impl MmioDeviceMultiWidth for VideoInterface {
             0x24 => self.bfbl = val,
             0x28 => self.bfbr = val,
             0x2c => warn!(target: "VI", "Writing to DPV/DPH makes no sense"),
-            0x30 => Self::write_di_register(&mut self.di0, val),
-            0x34 => Self::write_di_register(&mut self.di1, val),
-            0x38 => Self::write_di_register(&mut self.di2, val),
-            0x3c => Self::write_di_register(&mut self.di3, val),
             0x40 => self.dl0 = val,
             0x44 => self.dl1 = val,
             0x48 => { self.hsw = (val >> 16) as u16; self.hsr = (val & 0xffff) as u16; },
@@ -536,39 +558,88 @@ pub fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
 }
 
 impl Bus {
+    pub fn handle_task_vi_irq_sync(&mut self) {
+        let irq = self.hlwd.vi.irq_pending();
+        self.hlwd.pi.set_level(crate::dev::hlwd::compat::pi::FlipperIrq::Vi, irq);
+    }
+
     pub fn dump_xfb(&self) -> Box<[u8]> {
-        use crate::dev::hlwd::compat::vi::ycbcr_to_rgb;
+        self.hlwd.vi.dump_xfb(&self.mem1.data, &self.mem2.data)
+    }
+}
+
+impl VideoInterface {
+    fn dump_xfb(&self, mem1: &[u8], mem2: &[u8]) -> Box<[u8]> {
         use bmp::{Image, Pixel, px};
-        use core::ops::Deref;
-        let _dcr = self.hlwd.vi.dcr;
-        let tfbl = (self.hlwd.vi.tfbl - 1) as usize;
-        let mut xfb_addr = tfbl;
-        if tfbl & 0x1000_0000 == 0x1000_0000 {
-            xfb_addr = (tfbl & !0x1000_0000) << 5;
+        // FBA is a byte address unless POB selects 32-byte units. XOF and
+        // other control bits are not part of the address.
+        let field_address = |reg: u32| {
+            let addr = (reg & 0x00ff_ffff) as usize;
+            if reg & 0x1000_0000 != 0 { addr << 5 } else { addr }
+        };
+        let mut fields = [field_address(self.tfbl), field_address(self.bfbl)];
+        let interlaced = self.dcr & (1 << 2) == 0;
+        // An odd vertical origin makes the bottom field contain the first
+        // image row (gcnfb swaps the bases and the preblanking bias together).
+        if interlaced && (self.vto & 0x3ff) > (self.vte & 0x3ff) {
+            fields.swap(0, 1);
         }
-        let mem1 = self.mem1.data.deref();
-        // fixme resolution detection
-        const FIXME_LEN: usize = FIXME_WIDTH * FIXME_HEIGHT as usize * 2;
-        const FIXME_HEIGHT: u32 = 480;
-        const FIXME_WIDTH: usize = 640;
-        let mut yuyv_bytes = vec![0u8;FIXME_LEN];
-        yuyv_bytes.copy_from_slice(&mem1[xfb_addr..xfb_addr + FIXME_LEN]);
-        let mut img = Image::new(FIXME_WIDTH as u32, FIXME_HEIGHT);
-        for packed_stride in 0..(FIXME_LEN / 4) {
-            let start_byte = packed_stride * 4;
-            let (cb, y1, cr, y2) = (yuyv_bytes[start_byte], yuyv_bytes[start_byte+1], yuyv_bytes[start_byte+2], yuyv_bytes[start_byte+3]);
-            let (r, g, b) = ycbcr_to_rgb(y1, cb, cr);
-            let (x, y) = ((packed_stride * 2) % FIXME_WIDTH, (packed_stride * 2) / FIXME_WIDTH);
-            img.set_pixel(x as u32, y as u32, px!(r, g ,b));
-            if x+1 < FIXME_WIDTH {
+
+        let pcr = self.hsw;
+        let wpl = ((pcr >> 8) & 0xff) as usize;
+        let std = (pcr & 0xff) as usize;
+        let width = wpl * 16;
+        let stride = if std == 0 { width } else { std * 16 };
+        let field_height = ((self.vtr >> 4) & 0x3ff) as usize;
+        let field_count = if interlaced { 2 } else { 1 };
+        let height = field_height * field_count;
+
+        if width == 0 || height == 0 {
+            log::error!(target: "VI",
+                "XFB dump: VI not configured yet (PCR={pcr:04x}, VTR={:04x}, DCR={:04x})",
+                self.vtr, self.dcr,
+            );
+            return Box::default();
+        }
+
+        // STD is the distance between rows within a field, not necessarily
+        // the distance between adjacent output rows. Check each field's last
+        // visible row, without requiring padding after it.
+        let len = (field_height - 1) * stride * 2 + width * 2;
+        let mut field_data = [&[][..]; 2];
+        for (field, &addr) in fields[..field_count].iter().enumerate() {
+            let (memory, offset) = match addr {
+                0x0000_0000..=0x017f_ffff => (mem1, addr),
+                0x1000_0000..=0x13ff_ffff => (mem2, addr - 0x1000_0000),
+                _ => (&[][..], 0),
+            };
+            let data = offset.checked_add(len).and_then(|end| memory.get(offset..end));
+            let Some(data) = data else {
+                log::error!(target: "VI",
+                    "XFB dump: {width}x{height} (field stride {stride}) @ {addr:08x} runs out of bounds",
+                );
+                return Box::default();
+            };
+            field_data[field] = data;
+        }
+
+        let mut img = Image::new(width as u32, height as u32);
+        for row in 0..height {
+            let data = field_data[row % field_count];
+            let row_base = (row / field_count) * stride * 2;
+            for packed in 0..(width / 2) {
+                let off = row_base + packed * 4;
+                let (y1, cb, y2, cr) = (data[off], data[off + 1], data[off + 2], data[off + 3]);
+                let (r, g, b) = ycbcr_to_rgb(y1, cb, cr);
+                img.set_pixel((packed * 2) as u32, row as u32, px!(r, g, b));
                 let (r, g, b) = ycbcr_to_rgb(y2, cb, cr);
-                img.set_pixel(x as u32 + 1, y as u32, px!(r, g, b));
+                img.set_pixel((packed * 2 + 1) as u32, row as u32, px!(r, g, b));
             }
         }
         // stupid
-        let mut cur = std::io::Cursor::new(Vec::with_capacity(FIXME_LEN + 64));
+        let mut cur = std::io::Cursor::new(Vec::with_capacity(width * height * 3 + 64));
         if let Err(e) = img.to_writer(&mut cur) {
-            log::error!("Failed to save XFB dump {e}");
+            log::error!(target: "VI", "Failed to save XFB dump {e}");
             return Box::default();
         }
         let mut ret = cur.into_inner();
