@@ -6,6 +6,8 @@ use crate::bus::task::*;
 
 const DDR_REG_LEN: usize = 0xca + 1;
 const SEQ_REG_LEN: usize = 0x4c + 1;
+/// DDR_SEQ_VENDORID0, with one memory vendor ID in [0:7] and another in [8:15]
+pub const DDR_SEQ_VENDORID0: usize = 0x29;
 
 #[derive(Clone)]
 pub struct DdrInterface {
@@ -27,18 +29,24 @@ impl Default for DdrInterface {
 
 impl DdrInterface {
     pub fn new() -> Self {
-        DdrInterface {
+        let mut ddr = DdrInterface {
             ddr_reg: Box::new([0; DDR_REG_LEN]),
             seq_reg: Box::new([0; SEQ_REG_LEN]),
             seq_addr: 0,
             seq_data: 0,
             ahmflush: 0,
             ahmflush_ack: 0,
-        }
+        };
+        // default to single-rank (64M) Qimonda
+        ddr.set_vendor_ids(2, 0);
+        ddr
     }
 }
 
 impl DdrInterface {
+    pub fn set_vendor_ids(&mut self, lo: u8, hi: u8) {
+        self.seq_reg[DDR_SEQ_VENDORID0] = u16::from_le_bytes([lo, hi]);
+    }
     pub fn seq_read(&mut self, data: u16) {
         self.seq_addr = data;
         self.seq_data = self.seq_reg[data as usize];

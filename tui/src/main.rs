@@ -63,9 +63,18 @@ struct Args {
     /// When this flag is absent, guest software sees an empty slot.
     #[clap(short, long, value_name = "PORT", num_args = 0..=1, default_missing_value = "55021")]
     usbgecko: Option<u16>,
+    /// DDR vendor IDs reported in DDR_SEQ_VENDORID0 bits [0:7] and [8:15]
+    #[clap(long, value_name = "X,Y", default_value = "2,0", value_parser = parse_ddr_vid)]
+    ddr_vid: (u8, u8),
     /// Define log levels for the program
     #[clap(long, default_value="info")]
     logging: String,
+}
+
+fn parse_ddr_vid(s: &str) -> Result<(u8, u8), String> {
+    let (x, y) = s.split_once(',').ok_or("expected two values as X,Y")?;
+    let parse = |v: &str| v.parse::<u8>().map_err(|e| format!("invalid vendor ID '{v}': {e}"));
+    Ok((parse(x)?, parse(y)?))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -107,6 +116,8 @@ fn main() -> anyhow::Result<()> {
             process::exit(-1);
         }
     };
+
+    bus.hlwd.ddr.set_vendor_ids(args.ddr_vid.0, args.ddr_vid.1);
 
     // TODO: rework this into a Backend.
     if let Some(port) = args.usbgecko {

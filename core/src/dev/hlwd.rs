@@ -348,7 +348,10 @@ impl Hollywood {
         self.si = compat::si::SerialInterface::default();
         self.ai = compat::ai::AudioInterface::default();
         self.ahb = AhbInterface::default();
+        // The memory chips stay the same across a reset.
+        let vendor_id = self.ddr.seq_reg[ddr::DDR_SEQ_VENDORID0];
         self.ddr = ddr::DdrInterface::new();
+        self.ddr.seq_reg[ddr::DDR_SEQ_VENDORID0] = vendor_id;
         self.arb = ArbCfgInterface::default();
 
         self.unk_20 = 0;
