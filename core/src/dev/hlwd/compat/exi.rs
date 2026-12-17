@@ -1,12 +1,12 @@
 pub mod device;
 use anyhow::bail;
-use log::warn;
 use device::*;
 pub use device::sdgecko::*;
 pub use device::usbgecko::*;
 pub use device::rtc::*;
 pub use device::memorycard::*;
 
+use crate::bus::Bus;
 use crate::bus::mmio::*;
 use crate::bus::prim::*;
 use crate::bus::task::*;
@@ -52,7 +52,7 @@ impl From<u32> for EXITransfer {
 pub enum EXIChannelAction {
     None,
     ImmediateTransfer(EXITransferRequest),
-    DmaTransfer,
+    DmaTransfer { channel: usize },
     // CS just went low
     Deselect { channel: usize, cs: usize },
 }
@@ -242,7 +242,7 @@ impl EXIChannel {
         self.update_state();
 
         if self.state.dma {
-            return Ok(EXIChannelAction::DmaTransfer);
+            return Ok(EXIChannelAction::DmaTransfer { channel: self.idx });
         }
 
         let Some(cs) = self.state.cs else {
@@ -315,27 +315,26 @@ impl EXInterface {
         }
     }
 
-    fn route_action(&mut self, action: EXIChannelAction) -> anyhow::Result<()> {
+    fn route_action(&mut self, action: EXIChannelAction) -> anyhow::Result<Option<BusTask>> {
         match action {
-            EXIChannelAction::None => Ok(()),
-            EXIChannelAction::DmaTransfer => {
-                warn!(target: "EXI", "EXI DMA transfers are not supported yet");
-                Ok(())
+            EXIChannelAction::None => Ok(None),
+            EXIChannelAction::DmaTransfer { channel } => {
+                Ok(Some(BusTask::ExiDma { channel }))
             },
             EXIChannelAction::ImmediateTransfer(req) => {
                 let result = self.devices[req.channel][req.cs].transfer_imm(req)?;
                 self.channels[req.channel].data = result;
                 self.channels[req.channel].set_transfer_complete();
-                Ok(())
+                Ok(None)
             },
             EXIChannelAction::Deselect { channel, cs } => {
                 self.devices[channel][cs].on_deselect();
-                Ok(())
+                Ok(None)
             }
         }
     }
 
-    fn write_channel(&mut self, channel_idx: usize, off: usize, val: u32) -> anyhow::Result<()> {
+    fn write_channel(&mut self, channel_idx: usize, off: usize, val: u32) -> anyhow::Result<Option<BusTask>> {
         let action = self.channels[channel_idx].write(off, val)?;
         self.refresh_presence_bits();
         self.route_action(action)
@@ -357,13 +356,69 @@ impl MmioDevice for EXInterface {
     }
 
     fn write(&mut self, _access: AccessContext, off: usize, val: u32) -> anyhow::Result<Option<BusTask>> {
-        match off {
+        let task = match off {
             0x00..=0x10 => self.write_channel(0, off, val)?,
             0x14..=0x24 => self.write_channel(1, off - 0x14, val)?,
             0x28..=0x38 => self.write_channel(2, off - 0x28, val)?,
-            0x40..=0x7c => self.ppc_bootstrap[(off - 0x40) / 4] = val,
+            0x40..=0x7c => { self.ppc_bootstrap[(off - 0x40) / 4] = val; None },
             _ => bail!("EXI write {val:08x} to {off:x}"),
+        };
+        Ok(task)
+    }
+}
+
+impl Bus {
+    pub fn handle_task_exi_dma(&mut self, channel: usize) -> anyhow::Result<()> {
+        let chan = &self.hlwd.exi.channels[channel];
+        // TODO: this changes with HW_COMPAT[11]
+        let addr = chan.mar & 0x00ff_ffe0;
+        let len = chan.len as usize;
+        let kind = chan.state.transfer_type;
+        let clk = chan.state.clk;
+        let cs = chan.state.cs;
+
+        if let Some(cs) = cs {
+            match kind {
+                EXITransfer::ReadWrite => {
+                    bail!("Attempted EXI DMA RW xfer, which is impossible");
+                }
+                EXITransfer::Write => {
+                    let mut buf = vec![0u8; len];
+                    self.dma_read(Requester::Soc, addr, &mut buf)?;
+                    let mut off = 0;
+                    while off < len {
+                        let chunk = (len - off).min(4);
+                        let mut word_bytes = [0u8; 4];
+                        word_bytes[..chunk].copy_from_slice(&buf[off..off + chunk]);
+                        let req = EXITransferRequest {
+                            channel, cs, len: chunk as u32, kind: EXITransfer::Write,
+                            data: u32::from_be_bytes(word_bytes), clk,
+                        };
+                        // TODO: this is dumb
+                        self.hlwd.exi.devices[channel][cs].transfer_imm(req)?;
+                        off += chunk;
+                    }
+                }
+                EXITransfer::Read => {
+                    let mut buf = vec![0u8; len];
+                    let mut off = 0;
+                    while off < len {
+                        let chunk = (len - off).min(4);
+                        let req = EXITransferRequest {
+                            channel, cs, len: chunk as u32, kind: EXITransfer::Read,
+                            data: 0, clk,
+                        };
+                        let word = self.hlwd.exi.devices[channel][cs].transfer_imm(req)?;
+                        buf[off..off + chunk].copy_from_slice(&word.to_be_bytes()[..chunk]);
+                        off += chunk;
+                    }
+                    self.dma_write(Requester::Soc, addr, &buf)?;
+                }
+                _ => bail!("EXI transfer of unknown kind"),
+            }
         }
-        Ok(None)
+
+        self.hlwd.exi.channels[channel].set_transfer_complete();
+        Ok(())
     }
 }

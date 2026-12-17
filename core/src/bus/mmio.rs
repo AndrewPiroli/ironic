@@ -251,6 +251,7 @@ impl Bus {
                     BusTask::DiIrqSync => self.handle_task_di_irq_sync(),
                     BusTask::SiIrqSync => self.handle_task_si_irq_sync(),
                     BusTask::ViIrqSync => self.handle_task_vi_irq_sync(),
+                    BusTask::ExiDma { channel } => self.handle_task_exi_dma(channel)?,
                 }
             } else {
                 idx += 1;
