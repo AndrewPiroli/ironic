@@ -720,7 +720,7 @@ impl Bus {
                 privilege: None
             },
             kind: BusTask::SDHC(slot, task),
-            target_cycle: self.cycle + IO_POLL_INTERVAL,
+            target_cycle: self.cycle.load(std::sync::atomic::Ordering::Relaxed) + IO_POLL_INTERVAL,
         });
     }
     pub(crate) fn handle_task_sdhc(&mut self, _access: AccessContext, slot: SdhcSlot, task: SDHCTask) {

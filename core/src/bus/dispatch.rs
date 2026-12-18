@@ -6,23 +6,22 @@ use anyhow::bail;
 
 use crate::bus::*;
 use crate::bus::prim::*;
-use crate::dev::MEM1_SIZE;
 
 /// Top-level read/write functions for performing physical memory accesses.
 impl Bus {
     /// Memory Read for execution
-    pub(crate) fn fetch_memory(&self, addr: u32, len: usize) -> Option<&[u8]> {
+    pub(crate) fn fetch_memory<R>(&self, addr: u32, len: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         let handle = self.decode_phys_addr(addr)?;
-        let target = match handle.dev {
-            Device::Mem(MemDevice::MaskRom) => &self.mrom,
-            Device::Mem(MemDevice::Sram0) => &self.sram0,
-            Device::Mem(MemDevice::Sram1) => &self.sram1,
-            Device::Mem(MemDevice::Mem1) => &self.mem1,
-            Device::Mem(MemDevice::Mem2) => &self.mem2,
-            Device::Io(_) => return None,
-        };
         let off = (addr & handle.mask) as usize;
-        target.data.get(off..off.checked_add(len)?)
+        let end = off.checked_add(len)?;
+        match handle.dev {
+            Device::Mem(MemDevice::MaskRom) => Some(f(self.mrom.data.get(off..end)?)),
+            Device::Mem(MemDevice::Sram0) => Some(f(self.sram0.data.get(off..end)?)),
+            Device::Mem(MemDevice::Sram1) => Some(f(self.sram1.data.get(off..end)?)),
+            Device::Mem(MemDevice::Mem1) => Some(f(self.mem1.read().data.get(off..end)?)),
+            Device::Mem(MemDevice::Mem2) => Some(f(self.mem2.read().data.get(off..end)?)),
+            Device::Io(_) => None,
+        }
     }
 
     pub(crate) fn same_fetchable_memory(&self, start: u32, addr: u32, distance: usize) -> bool {
@@ -38,15 +37,15 @@ impl Bus {
         if !self.same_fetchable_memory(addr, last, 31) {
             return None;
         }
-        self.fetch_memory(addr, 32)?.try_into().ok()
+        self.fetch_memory(addr, 32, |b| b.try_into().ok())?
     }
 
     /// Helper for external software to write code and clear the icache
     pub fn patch_code(&mut self, addr: u32, bytes: &[u8]) -> anyhow::Result<()> {
-        if bytes.is_empty() || self.fetch_memory(addr, bytes.len()) == Some(bytes) {
+        if bytes.is_empty() || self.fetch_memory(addr, bytes.len(), |b| b == bytes) == Some(true) {
             return Ok(());
         }
-        if self.fetch_memory(addr, bytes.len()).is_none() {
+        if self.fetch_memory(addr, bytes.len(), |_| ()).is_none() {
             bail!("Code patch requires backed memory at {addr:08x}");
         }
         self.dma_write(Requester::Debugger, addr, bytes)?;
@@ -123,7 +122,7 @@ impl Bus {
     fn do_read(&self, requester: Requester, addr: u32, width: BusWidth) -> anyhow::Result<BusPacket> {
         let handle = match self.decode_phys_addr(addr) {
             Some (h)=> {h},
-            None => { bail!("Unresolved physical address {addr:08x}. current cycle count: {}", self.cycle); }
+            None => { bail!("Unresolved physical address {addr:08x}. current cycle count: {}", self.cycle.load(std::sync::atomic::Ordering::Relaxed)); }
         };
 
         let access = self.access_context(requester, addr, handle.dev);
@@ -153,10 +152,6 @@ impl Bus {
 }
 
 impl Bus {
-    fn mem1_oob(off: usize, len: usize) -> bool {
-        off.saturating_add(len) > MEM1_SIZE as usize
-    }
-
     /// Dispatch a physical read access to some memory device.
     fn do_mem_read(&self, _access: AccessContext, dev: MemDevice, off: usize, width: BusWidth) -> anyhow::Result<BusPacket> {
         use MemDevice::*;
@@ -168,7 +163,7 @@ impl Bus {
             BusWidth::B => 1,
             BusWidth::_32B => bail!("Invalid Access Width for memory reads"),
         };
-        if dev == Mem1 && Self::mem1_oob(off, width_len) { // TODO: should this return entropy?
+        if dev == Mem1 && crate::bus::decode::mem1_oob(off, width_len) { // TODO: should this return entropy?
             return Ok(match width {
                 BusWidth::W => Word(0xffff_ffff),
                 BusWidth::H => Half(0xffff),
@@ -177,12 +172,14 @@ impl Bus {
             });
         }
 
+        let mem1_guard;
+        let mem2_guard;
         let target_ref = match dev {
             MaskRom => &self.mrom,
             Sram0   => &self.sram0,
             Sram1   => &self.sram1,
-            Mem1    => &self.mem1,
-            Mem2    => &self.mem2,
+            Mem1    => { mem1_guard = self.mem1.read(); &*mem1_guard },
+            Mem2    => { mem2_guard = self.mem2.read(); &*mem2_guard },
         };
         Ok(match width {
             BusWidth::W => Word(target_ref.read::<u32>(off)?),
@@ -203,16 +200,18 @@ impl Bus {
             Byte(_) => 1,
             _ => bail!("Invalid write width"),
         };
-        if dev == Mem1 && Self::mem1_oob(off, width_len) {
+        if dev == Mem1 && crate::bus::decode::mem1_oob(off, width_len) {
             return Ok(());
         }
 
+        let mut mem1_guard;
+        let mut mem2_guard;
         let target_ref = match dev {
             MaskRom => { bail!("Writes on mask ROM are unsupported"); },
             Sram0   => &mut self.sram0,
             Sram1   => &mut self.sram1,
-            Mem1    => &mut self.mem1,
-            Mem2    => &mut self.mem2,
+            Mem1    => { mem1_guard = self.mem1.write(); &mut *mem1_guard },
+            Mem2    => { mem2_guard = self.mem2.write(); &mut *mem2_guard },
         };
         match msg {
             Word(val) => target_ref.write::<u32>(off, val)?,
@@ -224,21 +223,21 @@ impl Bus {
     }
 
     fn do_mem_dma_write(&mut self, _access: AccessContext, dev: MemDevice, off: usize, buf: &[u8]) -> anyhow::Result<()> {
-        if dev == MemDevice::Mem1 && Self::mem1_oob(off, buf.len()) {
+        if dev == MemDevice::Mem1 && crate::bus::decode::mem1_oob(off, buf.len()) {
             return Ok(());
         }
         match dev {
             MemDevice::MaskRom => bail!("Bus error: DMA write on mask ROM"),
             MemDevice::Sram0 => self.sram0.write_buf(off, buf)?,
             MemDevice::Sram1 => self.sram1.write_buf(off, buf)?,
-            MemDevice::Mem1 => self.mem1.write_buf(off, buf)?,
-            MemDevice::Mem2 => self.mem2.write_buf(off, buf)?,
+            MemDevice::Mem1 => self.mem1.write().write_buf(off, buf)?,
+            MemDevice::Mem2 => self.mem2.write().write_buf(off, buf)?,
         }
         Ok(())
     }
 
     fn do_mem_dma_read(&self, _access: AccessContext, dev: MemDevice, off: usize, buf: &mut [u8]) -> anyhow::Result<()> {
-        if dev == MemDevice::Mem1 && Self::mem1_oob(off, buf.len()) {
+        if dev == MemDevice::Mem1 && crate::bus::decode::mem1_oob(off, buf.len()) {
             buf.fill(0xff);
             return Ok(());
         }
@@ -246,8 +245,8 @@ impl Bus {
             MemDevice::MaskRom => bail!("Bus error: DMA read on mask ROM"),
             MemDevice::Sram0 => self.sram0.read_buf(off, buf)?,
             MemDevice::Sram1 => self.sram1.read_buf(off, buf)?,
-            MemDevice::Mem1 => self.mem1.read_buf(off, buf)?,
-            MemDevice::Mem2 => self.mem2.read_buf(off, buf)?,
+            MemDevice::Mem1 => self.mem1.read().read_buf(off, buf)?,
+            MemDevice::Mem2 => self.mem2.read().read_buf(off, buf)?,
         }
         Ok(())
     }

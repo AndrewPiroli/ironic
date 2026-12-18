@@ -29,6 +29,9 @@ pub enum CpuRes {
 pub struct Cpu {
     pub bus: Arc<RwLock<Bus>>,
     cache_control: Arc<icache::CacheControl>,
+    /// Fast path to memory for the MMU.
+    pub(crate) mem1: Arc<RwLock<crate::mem::BigEndianMemory>>,
+    pub(crate) mem2: Arc<RwLock<crate::mem::BigEndianMemory>>,
     /// The CPU's register file.
     pub reg: reg::RegisterFile,
     /// The system control co-processor.
@@ -45,9 +48,15 @@ pub struct Cpu {
 impl Cpu {
     pub fn new(bus: Arc<RwLock<Bus>>) -> Self {
         let cache_control = bus.read().cache_control.clone();
+        let (mem1, mem2) = {
+            let b = bus.read();
+            (b.mem1.clone(), b.mem2.clone())
+        };
         Cpu {
             bus,
             cache_control,
+            mem1,
+            mem2,
             reg: reg::RegisterFile::new(),
             p15: coproc::SystemControl::new(),
             scratch: 0,

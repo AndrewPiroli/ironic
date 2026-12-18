@@ -242,7 +242,7 @@ fn main() -> anyhow::Result<()> {
         Ok(_) => info!(target: "MEMSAVE", "NAND writes saved sucessfully"),
         Err(e) => error!(target: "MEMSAVE", "NAND writes failed to save {e}"),
     }
-    println!("Bus cycles elapsed: {}", bus_ref.cycle);
+    println!("Bus cycles elapsed: {}", bus_ref.cycle.load(std::sync::atomic::Ordering::Relaxed));
     process::exit(0);
 
 }
