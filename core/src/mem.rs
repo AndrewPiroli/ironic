@@ -62,6 +62,24 @@ pub struct BigEndianMemory {
     already_wrote: AtomicBool,
 }
 impl BigEndianMemory {
+    /// Writable storage whose changes are shared with the backing file.
+    /// Unlike emulated RAM/ROM initialization, disk writes must survive a restart.
+    pub fn new_persistent(filename: &Path) -> anyhow::Result<Self> {
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(filename)
+            .with_context(|| format!("Failed to open {} for writing", filename.display()))?;
+        let map = unsafe { MmapOptions::new().map_mut(&file)? };
+        let mut memory = Self::new(0);
+        memory.data = BackingMem::Mapped(map);
+        Ok(memory)
+    }
+
+    pub fn flush(&self) -> anyhow::Result<()> {
+        if let BackingMem::Mapped(map) = &self.data {
+            map.flush()?;
+        }
+        Ok(())
+    }
+
     pub fn new(len: usize) -> Self {
         let data = BackingMem::Local(vec![0u8; len]);
         BigEndianMemory { data, hash: None, writes: None, write_index: 0, already_wrote: AtomicBool::new(true)}

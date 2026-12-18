@@ -48,10 +48,22 @@ pub(super) struct Card {
     selected: bool,
     /// Cursor into the backing memory for the transfer in progress.
     rw_index: AtomicUsize,
+    /// SD bus width encoding: 0 for one bit, 2 for four bits.
+    bus_width: u8,
     /// Redirect Reads to SD Status Buffer
     reading_status: bool,
-    /// Buffer for SD Status Reads
+    /// Buffer for SD Status Reads (CMD6 status, ACMD13 SD Status, ACMD51 SCR, ACMD22)
     sd_status_buf: [u8; 64],
+    /// Number of blocks requested by the most recent CMD24/CMD25.
+    pub(super) last_wr_blocks: u32,
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        if let Err(err) = self.backing_mem.lock().flush() {
+            error!(target: LOG, "Cannot flush SD image: {err}");
+        }
+    }
 }
 
 impl Card {
@@ -63,7 +75,11 @@ impl Card {
             let metadata = f.metadata()?;
             len = metadata.len() as usize;
             card_inserted = true;
-            BigEndianMemory::from_file(len, filename, false)?
+            // Disk writes must survive a restart; fall back to a private copy if the image is read-only.
+            BigEndianMemory::new_persistent(filename).or_else(|err| {
+                error!(target: LOG, "Cannot open writable SD image: {err:#}");
+                BigEndianMemory::from_file(len, filename, false)
+            })?
         }
         else {
             len = 0;
@@ -84,8 +100,10 @@ impl Card {
             capacity,
             selected: Default::default(),
             rw_index: Default::default(),
+            bus_width: 0,
             reading_status: false,
             sd_status_buf: [0;64],
+            last_wr_blocks: 0,
         })
     }
 }
@@ -98,10 +116,14 @@ impl Card {
     pub(super) fn command(&mut self, cmd: Command, argument: u32) -> CmdRes {
         let acmd = std::mem::replace(&mut self.acmd, false);
         let (response, transfer) = match (acmd, cmd.index) {
-            (false, 0)  => (Some(self.cmd0(argument)), None),
+            // Hosts probe/reset SDIO before identifying the card. A memory-only
+            // card does not answer IO_SEND_OP_COND or IO_RW_DIRECT.
+            (false, 5 | 52) => (Some(Response::Timeout), None),
+            // GO_IDLE_STATE also resets an outstanding CMD55 prefix.
+            (_, 0)  => (Some(self.cmd0(argument)), None),
             (false, 8)  => (self.cmd8(argument), None),
             (true, 41)  => (Some(self.acmd41(argument)), None),
-            (false, 2)  => (Some(self.cmd2(argument)), None),
+            (false, 2)  => (self.cmd2(argument), None),
             (false, 3)  => (Some(self.cmd3(argument)), None),
             (false, 9)  => (Some(self.cmd9(argument)), None),
             (false, 7)  => (self.cmd7(argument), None),
@@ -111,11 +133,25 @@ impl Card {
             (true, 6)   => (Some(self.acmd6(argument)), None),
             (false, 6)  => (Some(self.cmd6(argument)), Some(TxDir::Read)),
             (false, 13) => (Some(self.cmd13(argument)), None),
+            (false, 12) => {
+                // Transfers complete synchronously, so this only has to leave Data/Rcv state.
+                self.reading_status = false;
+                self.state = CardState::Trans;
+                (Some(self.cmd13(argument)), None)
+            },
+            (true, 13)  => (Some(self.acmd13(argument)), Some(TxDir::Read)),
+            (true, 22)  => (Some(self.acmd22(argument)), Some(TxDir::Read)),
+            (true, 51)  => (Some(self.acmd51(argument)), Some(TxDir::Read)),
+            // SET_WR_BLK_ERASE_COUNT is a pre-erase optimization hint. Our
+            // backing image needs no erase cycles before the following write.
+            (true, 23)  => (Some(self.cmd13(argument)), None),
             (false, 17) => (Some(self.cmd17(argument)), Some(TxDir::Read)),
             (false, 24) => (Some(self.cmd24(argument)), Some(TxDir::Write)),
             (_, 55) => {
                 self.acmd = true;
-                (Some(Response::Regular(0)), None)
+                // APP_CMD tells the host that the following application command
+                // is accepted (APP_CMD bit 5 set in the card status).
+                (Some(Response::Regular(((self.state.bits_for_card_status() as u32) << 9) | (1 << 5))), None)
             }
             _ => {
                 error!(target: LOG, "SD Card {}CMD{} not implemented", match acmd { true => "A", false => ""}, cmd.index);
@@ -128,7 +164,7 @@ impl Card {
     pub(super) fn read_data(&self, buf: &mut [u8]) -> anyhow::Result<()> {
         let index = self.rw_index.load(Ordering::Relaxed);
         if self.reading_status {
-            if index + buf.len() >= self.sd_status_buf.len() {
+            if index + buf.len() > self.sd_status_buf.len() {
                 anyhow::bail!("SD Status Buffer read out of range");
             }
             buf.copy_from_slice(&self.sd_status_buf[index..index+buf.len()]);
@@ -160,33 +196,36 @@ impl Card {
             CardCapacity::HighCapacity => {
                 Some(Response::Regular(argument & 0xfff))
             },
+            // SDSC (v1.x) cards do not answer CMD8; the host sees a timeout.
             CardCapacity::StandardCapacity => {
-                None
+                Some(Response::Timeout)
             },
         }
     }
     fn cmd0(&mut self, _argument: u32) -> Response {
         self.state = CardState::Idle;
+        self.bus_width = 0;
+        self.rca = None;
+        self.selected = false;
         Response::Regular(0)
     }
     fn acmd41(&mut self, _argument: u32) -> Response {
         self.state = CardState::Ready;
         Response::Regular(self.ocr.0)
     }
-    fn cmd2(&mut self, _argument: u32) -> Response {
+    fn cmd2(&mut self, _argument: u32) -> Option<Response> {
+        // ALL_SEND_CID identifies only cards in Ready. Once CMD3 assigns an
+        // RCA, this card must stay silent so hosts can finish scanning the bus.
+        if self.state != CardState::Ready {
+            return Some(Response::Timeout);
+        }
         self.state = CardState::Ident;
-        Response::R2(self.cid.0)
+        Some(Response::R2(self.cid.0))
     }
     fn cmd3(&mut self, _argument: u32) -> Response {
         self.state = CardState::Stby;
-        self.rca = Some(NonZeroU16::new(0x4321).unwrap());
-        match self.rca {
-            Some(existing) => {
-                self.rca = Some(existing.checked_add(1).unwrap())
-            },
-            None => self.rca = Some(NonZeroU16::new(0x4321).unwrap()),
-        }
-        Response::Regular((self.rca.unwrap().get() as u32) << 16 | self.state.bits_for_card_status() as u32)
+        let rca = self.rca.get_or_insert(NonZeroU16::new(0x4322).unwrap());
+        Response::Regular((rca.get() as u32) << 16 | (self.state.bits_for_card_status() as u32) << 9)
     }
     fn cmd9(&mut self, _argument: u32) -> Response {
         Response::R2(self.csd.0)
@@ -246,9 +285,47 @@ impl Card {
         self.rw_index.store(byte_offset, Ordering::Relaxed);
         Response::Regular((self.state.bits_for_card_status() as u32) << 9)
     }
-    fn acmd6(&mut self, _argument: u32) -> Response {
-        // Set bus width command, we aren't emulating individual SD bus cycles, so this is just a stub
+    fn acmd6(&mut self, argument: u32) -> Response {
+        // No individual bus cycles are emulated, but SD Status reports this setting.
+        match argument & 3 {
+            0 => self.bus_width = 0,
+            2 => self.bus_width = 2,
+            _ => return Response::Regular(
+                ((self.state.bits_for_card_status() as u32) << 9) | (1 << 22)
+            ), // ILLEGAL_COMMAND: reserved bus width
+        }
         Response::Regular((self.state.bits_for_card_status() as u32) << 9)
+    }
+    /// Start a PIO/DMA read of a synthesized register out of `sd_status_buf`.
+    fn begin_register_read(&mut self) -> Response {
+        self.reading_status = true;
+        self.state = CardState::Data;
+        self.rw_index.store(0, Ordering::Relaxed);
+        Response::Regular((self.state.bits_for_card_status() as u32) << 9)
+    }
+    /// SEND_SCR: register structure 0, SD 1.10 (SDSC) or 2.00 (SDHC),
+    /// with mandatory 1-bit and 4-bit bus widths and no optional commands.
+    fn acmd51(&mut self, _argument: u32) -> Response {
+        self.sd_status_buf = [0; 64];
+        self.sd_status_buf[0] = match self.capacity {
+            CardCapacity::StandardCapacity => 1,
+            CardCapacity::HighCapacity => 2,
+        };
+        self.sd_status_buf[1] = 0x05;
+        self.begin_register_read()
+    }
+    /// SD_STATUS: ordinary writable SD memory, no protected area, speed class 0,
+    /// and no optional performance features. DAT_BUS_WIDTH reflects ACMD6.
+    fn acmd13(&mut self, _argument: u32) -> Response {
+        self.sd_status_buf = [0; 64];
+        self.sd_status_buf[0] = self.bus_width << 6;
+        self.begin_register_read()
+    }
+    /// SEND_NUM_WR_BLOCKS
+    fn acmd22(&mut self, _argument: u32) -> Response {
+        self.sd_status_buf = [0; 64];
+        self.sd_status_buf[0..4].copy_from_slice(&self.last_wr_blocks.to_be_bytes());
+        self.begin_register_read()
     }
     fn cmd6(&mut self, _argument: u32) -> Response {
         self.sd_status_buf = [0;64];
@@ -259,7 +336,13 @@ impl Card {
         Response::Regular(response)
     }
     fn cmd13(&mut self, _argument: u32) -> Response {
-        Response::Regular((self.state.bits_for_card_status() as u32) << 9)
+        let mut status = (self.state.bits_for_card_status() as u32) << 9;
+        // Transfers complete before returning to Trans. Without READY_FOR_DATA,
+        // hosts such as NetBSD poll SEND_STATUS forever.
+        if self.state == CardState::Trans {
+            status |= 1 << 8;
+        }
+        Response::Regular(status)
     }
     fn cmd17(&mut self, argument: u32) -> Response {
         let byte_offset = self.argument_to_byte_offset(argument);
@@ -329,7 +412,9 @@ impl OcrReg {
             CardCapacity::HighCapacity => 1 << 30, // CCS = 1: High Capacity
             CardCapacity::StandardCapacity => 0,    // CCS = 0: Standard Capacity
         };
-        Self((1 << 31 /* powerup complete */) | ccs | (1 << 20 /* 3.3v */))
+        // Linux complains about "exceeding card's volts" w/o this.
+        const VDD_WINDOW_2V7_3V6: u32 = 0x00ff_8000;
+        Self((1 << 31 /* powerup complete */) | ccs | VDD_WINDOW_2V7_3V6)
     }
 }
 
