@@ -75,10 +75,10 @@ impl Card {
             let metadata = f.metadata()?;
             len = metadata.len() as usize;
             card_inserted = true;
-            // Disk writes must survive a restart; fall back to a private copy if the image is read-only.
+            // Disk writes must survive a restart. Fall back to write tracking if the image is read-only.
             BigEndianMemory::new_persistent(filename).or_else(|err| {
                 error!(target: LOG, "Cannot open writable SD image: {err:#}");
-                BigEndianMemory::from_file(len, filename, false)
+                BigEndianMemory::from_file(len, filename, true)
             })?
         }
         else {
@@ -116,11 +116,11 @@ impl Card {
     pub(super) fn command(&mut self, cmd: Command, argument: u32) -> CmdRes {
         let acmd = std::mem::replace(&mut self.acmd, false);
         let (response, transfer) = match (acmd, cmd.index) {
+            // GO_IDLE_STATE also resets an outstanding CMD55 prefix. TODO: check
+            (_, 0)  => (Some(self.cmd0(argument)), None),
             // Hosts probe/reset SDIO before identifying the card. A memory-only
             // card does not answer IO_SEND_OP_COND or IO_RW_DIRECT.
             (false, 5 | 52) => (Some(Response::Timeout), None),
-            // GO_IDLE_STATE also resets an outstanding CMD55 prefix.
-            (_, 0)  => (Some(self.cmd0(argument)), None),
             (false, 8)  => (self.cmd8(argument), None),
             (true, 41)  => (Some(self.acmd41(argument)), None),
             (false, 2)  => (self.cmd2(argument), None),
@@ -142,15 +142,13 @@ impl Card {
             (true, 13)  => (Some(self.acmd13(argument)), Some(TxDir::Read)),
             (true, 22)  => (Some(self.acmd22(argument)), Some(TxDir::Read)),
             (true, 51)  => (Some(self.acmd51(argument)), Some(TxDir::Read)),
-            // SET_WR_BLK_ERASE_COUNT is a pre-erase optimization hint. Our
-            // backing image needs no erase cycles before the following write.
+            // SET_WR_BLK_ERASE_COUNT is a pre-erase optimization hint.
             (true, 23)  => (Some(self.cmd13(argument)), None),
             (false, 17) => (Some(self.cmd17(argument)), Some(TxDir::Read)),
             (false, 24) => (Some(self.cmd24(argument)), Some(TxDir::Write)),
             (_, 55) => {
                 self.acmd = true;
-                // APP_CMD tells the host that the following application command
-                // is accepted (APP_CMD bit 5 set in the card status).
+                // APP_CMD bit 5 set in the card status
                 (Some(Response::Regular(((self.state.bits_for_card_status() as u32) << 9) | (1 << 5))), None)
             }
             _ => {
@@ -196,7 +194,7 @@ impl Card {
             CardCapacity::HighCapacity => {
                 Some(Response::Regular(argument & 0xfff))
             },
-            // SDSC (v1.x) cards do not answer CMD8; the host sees a timeout.
+            // SDSC cards do not answer CMD8
             CardCapacity::StandardCapacity => {
                 Some(Response::Timeout)
             },
@@ -224,7 +222,7 @@ impl Card {
     }
     fn cmd3(&mut self, _argument: u32) -> Response {
         self.state = CardState::Stby;
-        let rca = self.rca.get_or_insert(NonZeroU16::new(0x4322).unwrap());
+        let rca = self.rca.get_or_insert(NonZeroU16::new(0x4321).unwrap());
         Response::Regular((rca.get() as u32) << 16 | (self.state.bits_for_card_status() as u32) << 9)
     }
     fn cmd9(&mut self, _argument: u32) -> Response {
@@ -286,7 +284,6 @@ impl Card {
         Response::Regular((self.state.bits_for_card_status() as u32) << 9)
     }
     fn acmd6(&mut self, argument: u32) -> Response {
-        // No individual bus cycles are emulated, but SD Status reports this setting.
         match argument & 3 {
             0 => self.bus_width = 0,
             2 => self.bus_width = 2,
@@ -296,7 +293,7 @@ impl Card {
         }
         Response::Regular((self.state.bits_for_card_status() as u32) << 9)
     }
-    /// Start a PIO/DMA read of a synthesized register out of `sd_status_buf`.
+    /// Start a PIO/DMA read out of `sd_status_buf`.
     fn begin_register_read(&mut self) -> Response {
         self.reading_status = true;
         self.state = CardState::Data;
@@ -315,7 +312,7 @@ impl Card {
         self.begin_register_read()
     }
     /// SD_STATUS: ordinary writable SD memory, no protected area, speed class 0,
-    /// and no optional performance features. DAT_BUS_WIDTH reflects ACMD6.
+    /// and no optional performance features.
     fn acmd13(&mut self, _argument: u32) -> Response {
         self.sd_status_buf = [0; 64];
         self.sd_status_buf[0] = self.bus_width << 6;
@@ -412,7 +409,6 @@ impl OcrReg {
             CardCapacity::HighCapacity => 1 << 30, // CCS = 1: High Capacity
             CardCapacity::StandardCapacity => 0,    // CCS = 0: Standard Capacity
         };
-        // Linux complains about "exceeding card's volts" w/o this.
         const VDD_WINDOW_2V7_3V6: u32 = 0x00ff_8000;
         Self((1 << 31 /* powerup complete */) | ccs | VDD_WINDOW_2V7_3V6)
     }

@@ -266,7 +266,6 @@ impl SDInterface {
         const VOLTAGE_SUPPORT_3_3V: u32 = 1 << 24;
         const SD_BASE_CLK_10MHZ: u32 = 10 << 8;
         const DMA_SUPPORT: u32 = 1 << 22;
-        // Timeout Clock Frequency, leaving this as 0 breaks Linux's SDHCI driver
         const TIMEOUT_CLK_10MHZ: u32 = 10 | (1 << 6);
         self.raw_write(SDRegisters::Capabilities.base_offset(), VOLTAGE_SUPPORT_3_3V | SD_BASE_CLK_10MHZ | DMA_SUPPORT | TIMEOUT_CLK_10MHZ);
         // Maximum Current Capabilities Register
@@ -417,6 +416,8 @@ impl SDInterface {
                 self.setreg(reg, new);
                 // Writing the SDMA address resumes a boundary-stopped transfer,
                 // including when the host writes back the unchanged address.
+                // Technically this is only supposed to happen when the uppermost byte is written
+                // but currently there is no way to detect that here. (FIXME)
                 if let TransferState::Dma(dir) = self.tx {
                     return Some(SDHCTask::DoDma(dir));
                 }
@@ -626,13 +627,14 @@ impl SDInterface {
     }
     /// Like `cmd_complete`, but also raises Transfer Complete in the same go, for
     /// a busy-response command whose busy period we model as finishing instantly.
+    // todo: check
     fn cmd_complete_with_busy_clear(&mut self) -> bool {
         debug!(target: self.slot.log_target(), "CMD complete int (with busy clear)");
         const CMD_COMPLETE_MASK: u32 = 1;
         const TRANSFER_COMPLETE_MASK: u32 = 1 << 1;
         return self.raise_int(CMD_COMPLETE_MASK | TRANSFER_COMPLETE_MASK);
     }
-    /// Transfer Block Size, bits [11:0] of the BlockSize register (status reads are 64 bytes, not 512).
+    /// Transfer Block Size, bits [11:0] of the BlockSize register
     fn block_size(&self) -> usize {
         match (self.raw_read(SDRegisters::BlockSize.base_offset() & 0xffff_fffc) & 0xfff) as usize {
             0 => BLOCK_LEN,
@@ -709,6 +711,7 @@ impl SDInterface {
     }
 }
 
+// :(
 impl SDInterface {
     /// Merge a sub-word write into the containing register word (for the hw byteswapper).
     fn merge_sub_write(&self, off: usize, width: usize, val: u32) -> (usize, u32) {
@@ -721,6 +724,7 @@ impl SDInterface {
     }
 }
 
+// :(
 impl MmioDeviceMultiWidth for SDInterface {
     // The bus hands us big-endian offsets; the register file is little-endian.
     fn read8(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {

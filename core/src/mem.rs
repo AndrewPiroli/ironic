@@ -62,8 +62,8 @@ pub struct BigEndianMemory {
     already_wrote: AtomicBool,
 }
 impl BigEndianMemory {
-    /// Writable storage whose changes are shared with the backing file.
-    /// Unlike emulated RAM/ROM initialization, disk writes must survive a restart.
+    /// Writable storage whose changes are written back to the filesystem
+    // :( FIXME
     pub fn new_persistent(filename: &Path) -> anyhow::Result<Self> {
         let file = std::fs::OpenOptions::new().read(true).write(true).open(filename)
             .with_context(|| format!("Failed to open {} for writing", filename.display()))?;
