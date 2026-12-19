@@ -11,6 +11,8 @@ pub enum TxDir {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Response {
+    /// No card response to a command that expects one.
+    Timeout,
     /// R1, R3, R4, R5, R6, R7. Part 1 [39:8] to Part 2 [31:0]
     Regular(u32),
     // AutoCMD12(u32), // Part 1 [39:8] to Part 2 [127:96]
@@ -28,10 +30,12 @@ pub(super) struct CmdRes {
 pub(super) struct Command {
     pub index: u8,
     _ty: CommandType,
-    _data_present: bool,
+    pub(super) data_present: bool,
     // command_idx_ck: bool,
     // crc_ck: bool,
     _response: bool,
+    /// Response Type Select: R1b (response with busy)
+    pub(super) busy: bool,
 }
 
 impl From<u32> for Command {
@@ -39,10 +43,11 @@ impl From<u32> for Command {
         Self {
             index: ((value & 0x3f00) >> 8) as u8,
             _ty: CommandType::new(((value & (1<<6)) >> 6) == 1, ((value & (1<<7)) >> 7) == 1),
-            _data_present: ((value & (1<<5)) >> 5 == 1),
+            data_present: ((value & (1<<5)) >> 5 == 1),
             // command_idx_ck: ((value & (1<<4)) >> 5 == 1),
             // crc_ck: ((value & (1<<3)) >> 5 == 1),
             _response: value & 0b11 != 0,
+            busy: value & 0b11 == 0b11,
         }
     }
 }
@@ -80,6 +85,12 @@ impl SdDevice {
         match self {
             Self::Card(c) => c.present(),
             Self::Sdio(d) => d.present(),
+        }
+    }
+
+    pub(super) fn note_write_blocks(&mut self, blocks: u32) {
+        if let Self::Card(c) = self {
+            c.last_wr_blocks = blocks;
         }
     }
 

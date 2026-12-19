@@ -232,7 +232,6 @@ pub struct SDInterface {
     slot: SdhcSlot,
     pending_interrupt_flags: u32,
     insert_raised: bool,
-    first_ack: bool,
     tx: TransferState,
     block_bytes_left: AtomicU32,
     device: SdDevice,
@@ -253,7 +252,6 @@ impl SDInterface {
             slot,
             pending_interrupt_flags: 0,
             insert_raised: false,
-            first_ack: false,
             tx: TransferState::Idle,
             block_bytes_left: AtomicU32::new(0),
             device,
@@ -268,7 +266,8 @@ impl SDInterface {
         const VOLTAGE_SUPPORT_3_3V: u32 = 1 << 24;
         const SD_BASE_CLK_10MHZ: u32 = 10 << 8;
         const DMA_SUPPORT: u32 = 1 << 22;
-        self.raw_write(SDRegisters::Capabilities.base_offset(), VOLTAGE_SUPPORT_3_3V | SD_BASE_CLK_10MHZ | DMA_SUPPORT);
+        const TIMEOUT_CLK_10MHZ: u32 = 10 | (1 << 6);
+        self.raw_write(SDRegisters::Capabilities.base_offset(), VOLTAGE_SUPPORT_3_3V | SD_BASE_CLK_10MHZ | DMA_SUPPORT | TIMEOUT_CLK_10MHZ);
         // Maximum Current Capabilities Register
         const CURRENT_CAP_3_3V_MAX: u32 = 0xff;
         self.raw_write(SDRegisters::MaxCurrentCapabilities.base_offset(), CURRENT_CAP_3_3V_MAX);
@@ -296,14 +295,30 @@ impl SDInterface {
                 let cmd = device::Command::from(new);
                 debug!(target: self.slot.log_target(), "Command {cmd:?}");
                 let arg = self.raw_read(SDRegisters::Argument.base_offset());
+                let needs_busy_clear = cmd.busy && !cmd.data_present;
+                if matches!(cmd.index, 24 | 25) {
+                    let blocks = self.raw_read(SDRegisters::BlockCount.base_offset() & 0xffff_fffc) >> 16;
+                    self.device.note_write_blocks(blocks.max(1));
+                }
                 let CmdRes { response, transfer } = self.device.command(cmd, arg);
+                if response == Some(Response::Timeout) {
+                    // Error Status bit 0 is Command Timeout (Normal Int bit 15 summarizes it).
+                    // Do not also report Command Complete.
+                    const CMD_TIMEOUT_MASK: u32 = 1 << 16;
+                    return self.raise_int(CMD_TIMEOUT_MASK).then_some(SDHCTask::RaiseInt);
+                }
                 if let Some(response) = response {
                     self.apply_response(response);
                 }
                 if let Some(dir) = transfer {
                     self.tx = TransferState::Pending(dir);
                 }
-                if self.cmd_complete() {
+                if needs_busy_clear {
+                    if self.cmd_complete_with_busy_clear() {
+                        return Some(SDHCTask::RaiseInt);
+                    }
+                }
+                else if self.cmd_complete() {
                     return Some(SDHCTask::RaiseInt);
                 }
             }
@@ -329,11 +344,32 @@ impl SDInterface {
                 const RW1C_MASK: u32 = 0xf1ff; // mask of the bits that are rw1c, all others are reserved or ROC.
                 let new = old & !(new & RW1C_MASK);
                 self.setreg(reg, new);
+                // Keep the Error Interrupt summary bit (Normal Int bit 15) in sync.
+                let status = self.raw_read(SDRegisters::NormalIntStatus.base_offset());
+                let summary = if status >> 16 != 0 { 1 << 15 } else { 0 };
+                self.raw_write(SDRegisters::NormalIntStatus.base_offset(), (status & !(1 << 15)) | summary);
             },
-            SDRegisters::NormalIntSignalEnable | SDRegisters::NormalIntStatusEnable => {
+            SDRegisters::NormalIntSignalEnable => {
                 debug!(target: self.slot.log_target(), "{reg:?} {new:b}");
                 self.setreg(reg, new);
-                if self.do_pending_ints() || self.insert_card() || self.first_ack() {
+                let pending = self.do_pending_ints();
+                let inserted = self.insert_card();
+                // Signal masks may be enabled after status has already latched
+                // (e.g. a driver waiting for a PIO buffer to become ready).
+                if pending || inserted || self.interrupt_signaled() {
+                    return Some(SDHCTask::RaiseInt);
+                }
+            },
+            SDRegisters::NormalIntStatusEnable => {
+                debug!(target: self.slot.log_target(), "{reg:?} {new:b}");
+                self.setreg(reg, new);
+                if self.do_pending_ints() || self.insert_card() {
+                    return Some(SDHCTask::RaiseInt);
+                }
+            },
+            SDRegisters::ErrorIntSignalEnable => {
+                self.setreg(reg, new);
+                if self.interrupt_signaled() {
                     return Some(SDHCTask::RaiseInt);
                 }
             },
@@ -378,8 +414,11 @@ impl SDInterface {
             },
             SDRegisters::SystemAddress => {
                 self.setreg(reg, new);
-                if old & 0xff00_0000 != new & 0xff00_0000
-                    && let TransferState::Dma(dir) = self.tx {
+                // Writing the SDMA address resumes a boundary-stopped transfer,
+                // including when the host writes back the unchanged address.
+                // Technically this is only supposed to happen when the uppermost byte is written
+                // but currently there is no way to detect that here. (FIXME)
+                if let TransferState::Dma(dir) = self.tx {
                     return Some(SDHCTask::DoDma(dir));
                 }
             }
@@ -389,7 +428,6 @@ impl SDInterface {
             SDRegisters::BlockSize |
             SDRegisters::Argument |
             SDRegisters::ErrorIntStatusEnable |
-            SDRegisters::ErrorIntSignalEnable |
             SDRegisters::TimeoutControl |
             SDRegisters::PowerControl => {
                 // No special handling needed for these registers
@@ -404,6 +442,7 @@ impl SDInterface {
     }
     fn apply_response(&mut self, response: Response) {
         match response {
+            Response::Timeout => unreachable!("timeouts are handled before applying a response"),
             Response::Regular(r) => {
                 self.raw_write(SDRegisters::Response.base_offset(), r);
             },
@@ -458,6 +497,10 @@ impl SDInterface {
         let signal = self.raw_read(SDRegisters::NormalIntSignalEnable.base_offset());
         signal & int != 0
     }
+    fn interrupt_signaled(&self) -> bool {
+        self.raw_read(SDRegisters::NormalIntStatus.base_offset())
+            & self.raw_read(SDRegisters::NormalIntSignalEnable.base_offset()) != 0
+    }
     fn do_pending_ints(&mut self) -> bool {
         if self.pending_interrupt_flags == 0 {
             return false;
@@ -478,7 +521,8 @@ impl SDInterface {
         }
         if latched {
             let sisr = self.raw_read(SDRegisters::SlotIntStatus.base_offset()) & 0xffff;
-            self.setreg(SDRegisters::NormalIntStatus, nisr);
+            let summary = if nisr >> 16 != 0 { 1 << 15 } else { 0 };
+            self.raw_write(SDRegisters::NormalIntStatus.base_offset(), nisr | summary);
             self.setreg(SDRegisters::SlotIntStatus, sisr | 0x1); // slot 1
         }
         return assert;
@@ -488,7 +532,8 @@ impl SDInterface {
         if self.status_enabled(int) {
             let nisr = self.raw_read(SDRegisters::NormalIntStatus.base_offset());
             let sisr = self.raw_read(SDRegisters::SlotIntStatus.base_offset()) & 0xffff;
-            self.setreg(SDRegisters::NormalIntStatus, nisr | int);
+            let summary = if int >> 16 != 0 { 1 << 15 } else { 0 };
+            self.raw_write(SDRegisters::NormalIntStatus.base_offset(), nisr | int | summary);
             self.setreg(SDRegisters::SlotIntStatus, sisr | 0x1); // slot 1
             self.signal_enabled(int)
         }
@@ -499,10 +544,9 @@ impl SDInterface {
     }
     fn reset_all(&mut self) {
         debug!(target: self.slot.log_target(), "SD interface software reset for ALL");
-        let card_detection_circuit_status = self.raw_read(SDRegisters::PresentState.base_offset()) & 0x70000;
+        let card_detection_circuit_status = self.raw_read(SDRegisters::PresentState.base_offset()) & 0xf0000;
         self.register_file = [0; 256];
         self.pending_interrupt_flags = 0;
-        self.first_ack = false;
         self.block_bytes_left.store(0, Ordering::Relaxed);
         self.init_hwinit_regs();
         self.raw_write(SDRegisters::PresentState.base_offset(), card_detection_circuit_status);
@@ -571,24 +615,31 @@ impl SDInterface {
             return false;
         }
         let current_state = self.raw_read(SDRegisters::PresentState.base_offset());
-        self.setreg(SDRegisters::PresentState, current_state | (1<<16) | (1<<17) | (1 << 18)); // card inserted
+        self.setreg(SDRegisters::PresentState, current_state | (1<<16) | (1<<17) | (1 << 18) | (1 << 19)); // card inserted, stable, detected, and writable (WP pin high)
         self.insert_raised = true;
         const INSERT_INT_MASK: u32 = 1 << 6;
         return self.raise_int(INSERT_INT_MASK);
-    }
-    fn first_ack(&mut self) -> bool {
-        if self.first_ack || !self.device.present() {
-            return false;
-        }
-        self.first_ack = true;
-        debug!(target: self.slot.log_target(), "Sending inital ack for card setup");
-        const CMD_COMPLETE_MASK: u32 = 1;
-        return self.raise_int(CMD_COMPLETE_MASK);
     }
     fn cmd_complete(&mut self) -> bool {
         debug!(target: self.slot.log_target(), "CMD complete int");
         const CMD_COMPLETE_MASK: u32 = 1;
         return self.raise_int(CMD_COMPLETE_MASK);
+    }
+    /// Like `cmd_complete`, but also raises Transfer Complete in the same go, for
+    /// a busy-response command whose busy period we model as finishing instantly.
+    // todo: check
+    fn cmd_complete_with_busy_clear(&mut self) -> bool {
+        debug!(target: self.slot.log_target(), "CMD complete int (with busy clear)");
+        const CMD_COMPLETE_MASK: u32 = 1;
+        const TRANSFER_COMPLETE_MASK: u32 = 1 << 1;
+        return self.raise_int(CMD_COMPLETE_MASK | TRANSFER_COMPLETE_MASK);
+    }
+    /// Transfer Block Size, bits [11:0] of the BlockSize register
+    fn block_size(&self) -> usize {
+        match (self.raw_read(SDRegisters::BlockSize.base_offset() & 0xffff_fffc) & 0xfff) as usize {
+            0 => BLOCK_LEN,
+            n => n,
+        }
     }
     fn blocks_remaining(&self) -> u32 {
         self.raw_read(SDRegisters::BlockCount.base_offset() & 0xffff_fffc) >> 16
@@ -605,7 +656,7 @@ impl SDInterface {
             warn!(target: self.slot.log_target(), "Tried to send a buffer ready but blocks_remaining == 0");
             return false;
         }
-        self.block_bytes_left.store(BLOCK_LEN as u32, Ordering::Relaxed);
+        self.block_bytes_left.store(self.block_size() as u32, Ordering::Relaxed);
         self.setreg(SDRegisters::BlockCount, blocks_remaining - 1);
         trace!(target: self.slot.log_target(), "Buffer Ready {dir:?}");
         // Present State: Buffer Enable & Transfer Active for this direction, plus
@@ -660,10 +711,44 @@ impl SDInterface {
     }
 }
 
-impl MmioDevice for SDInterface {
-    type Width = u32;
+// :(
+impl SDInterface {
+    /// Merge a sub-word write into the containing register word (for the hw byteswapper).
+    fn merge_sub_write(&self, off: usize, width: usize, val: u32) -> (usize, u32) {
+        let aligned_off = off & !0x3;
+        let shift = (off & 0x3) * 8;
+        let mask: u32 = ((1u64 << (width * 8)) - 1) as u32;
+        let old = self.raw_read(aligned_off);
+        let merged = (old & !(mask << shift)) | ((val & mask) << shift);
+        (aligned_off, merged)
+    }
+}
 
-    fn read(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
+// :(
+impl MmioDeviceMultiWidth for SDInterface {
+    // The bus hands us big-endian offsets; the register file is little-endian.
+    fn read8(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
+        let reg_off = off ^ 0x3;
+        let shift = (reg_off & 0x3) * 8;
+        let word = self.raw_read(reg_off & !0x3);
+        Ok(BusPacket::Byte(((word >> shift) & 0xff) as u8))
+    }
+    fn read16(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
+        let reg_off = off ^ 0x2;
+        let shift = (reg_off & 0x3) * 8;
+        let word = self.raw_read(reg_off & !0x3);
+        Ok(BusPacket::Half(((word >> shift) & 0xffff) as u16))
+    }
+    fn write8(&mut self, access: AccessContext, off: usize, val: u8) -> anyhow::Result<Option<BusTask>> {
+        let (aligned_off, merged) = self.merge_sub_write(off, 1, val as u32);
+        self.write32(access, aligned_off, merged)
+    }
+    fn write16(&mut self, access: AccessContext, off: usize, val: u16) -> anyhow::Result<Option<BusTask>> {
+        let (aligned_off, merged) = self.merge_sub_write(off, 2, val as u32);
+        self.write32(access, aligned_off, merged)
+    }
+
+    fn read32(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
         trace!(target: self.slot.log_target(), "MMIO read: 0x{off:x}");
         if off == SDRegisters::BufferDataPort.base_offset() {
             return self.read_buffer_data_port();
@@ -671,7 +756,7 @@ impl MmioDevice for SDInterface {
         Ok(BusPacket::Word(self.raw_read(off)))
     }
 
-    fn write(&mut self, _access: AccessContext, off: usize, val: Self::Width) -> anyhow::Result<Option<BusTask>> {
+    fn write32(&mut self, _access: AccessContext, off: usize, val: u32) -> anyhow::Result<Option<BusTask>> {
         debug!(target: self.slot.log_target(), "MMIO write: 0x{off:x} = 0x{val:x}");
         let old = self.raw_read(off);
         let regs = SDRegisters::get_affected_registers(off, old, val);
@@ -746,8 +831,8 @@ impl Bus {
                 let mut block_count = self.sdhc(slot).blocks_remaining();
                 let mut current_addr = sysaddr;
                 debug!(target: log, "Starting DMA {dir:?} Tx at sysaddr: {sysaddr:x}");
-                let block_len = BLOCK_LEN as u32;
-                let mut buf = vec![0u8; BLOCK_LEN];
+                let block_len = self.sdhc(slot).block_size() as u32;
+                let mut buf = vec![0u8; block_len as usize];
                 while current_addr + block_len <= stop_addr && block_count > 0 {
                     match dir {
                         TxDir::Read => {
