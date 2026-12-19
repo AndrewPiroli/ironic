@@ -19,8 +19,11 @@ impl Default for MemInterface {
 
 impl MemInterface {
     pub fn new() -> Self {
+        let mut reg = [0; 0x40];
+        // MEM_CONFIG, retail reports 24MiB of MEM1 as 0x0002
+        reg[0x28 / 2] = 0x0002;
         MemInterface {
-            reg: [0; 0x40],
+            reg,
             ddr_data: 0,
             ddr_addr: 0,
         }
