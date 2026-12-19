@@ -281,13 +281,13 @@ impl Bus {
             backing: self.nand.data.clone(),
             off,
             op: IoOp::Read { len },
-            kind: IoKind::NandRead { databuf: reg.databuf, eccbuf: reg.eccbuf, len },
+            kind: IoKind::NandRead { databuf: reg.databuf, eccbuf: reg.eccbuf, len, irq: cmd.irq },
         });
         Ok(())
     }
 
     /// The NAND page read finished on the I/O worker: do the DMA and complete the command.
-    pub(crate) fn handle_io_nand_read(&mut self, databuf: u32, eccbuf: u32, len: usize, result: Result<Vec<u8>, String>) -> anyhow::Result<()> {
+    pub(crate) fn handle_io_nand_read(&mut self, databuf: u32, eccbuf: u32, len: usize, irq: bool, result: Result<Vec<u8>, String>) -> anyhow::Result<()> {
         let mut local_buf = match result {
             Ok(b) => b,
             Err(e) => bail!("NAND read failed on host: {e}"),
@@ -304,7 +304,7 @@ impl Bus {
             let new_ecc = calc_ecc(&mut local_buf[(i * 0x200)..]);
             self.dma_write(Requester::Soc, addr, &new_ecc.to_be_bytes())?;
         }
-        self.finish_nand_cmd();
+        self.finish_nand_cmd(irq);
         Ok(())
     }
 
@@ -330,10 +330,13 @@ impl Bus {
         Ok(())
     }
 
-    /// Mark the current command completed and raise the interrupt.
-    fn finish_nand_cmd(&mut self) {
-        // NOTE: Skyeye *always* asserts an IRQ?
-        self.hlwd.irq.assert(HollywoodIrq::Nand, &mut self.hlwd.pi);
+    /// Mark the current command completed, and raise the interrupt if the command asked for one.
+    fn finish_nand_cmd(&mut self, irq: bool) {
+        // Only on request: software that polls the IRQ (e.g. MINI) would otherwise see the one from
+        // a prefix command and consume a still-in-flight read.
+        if irq {
+            self.hlwd.irq.assert(HollywoodIrq::Nand, &mut self.hlwd.pi);
+        }
         // Mark this command as completed
         self.nand.reg.ctrl &= 0x7fff_ffff;
     }
@@ -395,7 +398,7 @@ impl Bus {
         // Increment cycle counter for NAND state machine
         self.nand.reg._cycle = next_cycle;
         if !deferred {
-            self.finish_nand_cmd();
+            self.finish_nand_cmd(cmd.irq);
         }
         Ok(())
     }

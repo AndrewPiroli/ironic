@@ -56,7 +56,7 @@ pub enum IoKind {
     /// A DI read; finish the DI command.
     Di,
     /// A NAND page read; DMA it out and finish the NAND command.
-    NandRead { databuf: u32, eccbuf: u32, len: usize },
+    NandRead { databuf: u32, eccbuf: u32, len: usize, irq: bool },
     /// A block fetched for an SDHC PIO read.
     SdPioRead { slot: SdhcSlot, io_gen: u32 },
     /// Data for an SDHC SDMA read.
@@ -207,7 +207,7 @@ impl Bus {
             match kind {
                 IoKind::Posted => {},
                 IoKind::Di => self.handle_io_di(result)?,
-                IoKind::NandRead { databuf, eccbuf, len } => self.handle_io_nand_read(databuf, eccbuf, len, result)?,
+                IoKind::NandRead { databuf, eccbuf, len, irq } => self.handle_io_nand_read(databuf, eccbuf, len, irq, result)?,
                 IoKind::SdPioRead { slot, io_gen } => self.handle_io_sd_pio(slot, io_gen, result),
                 IoKind::SdDmaRead { slot, io_gen, fin } => self.handle_io_sd_dma(slot, io_gen, fin, result)?,
             }
