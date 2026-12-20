@@ -5,15 +5,31 @@ members = [
 	"tui",
 	"vendor/rust-elf",
 ]
-resolver = "2"
+resolver = "3"
 
 [profile.deboog]
 inherits = "dev"
 opt-level = 0
 
+[profile.deboog.build-override]
+debug = true
+
 [profile.dev]
 opt-level = 1
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = "s"
 
 [profile.release]
 debug = true
+lto = "thin"
+incremental = true
+codegen-units = 128
+
+[profile.release-full]
+inherits = "release"
 lto = true
+codegen-units = 1
+incremental = false
+
