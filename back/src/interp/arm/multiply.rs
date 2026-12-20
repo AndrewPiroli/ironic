@@ -3,6 +3,32 @@ use ironic_core::cpu::Cpu;
 use crate::bits::arm::*;
 use crate::interp::DispatchRes;
 
+pub fn smull(cpu: &mut Cpu, op: SignedMlBits) -> DispatchRes {
+    let res = (cpu.reg[op.rm()] as i32 as i64)
+        .wrapping_mul(cpu.reg[op.rn()] as i32 as i64) as u64;
+    cpu.reg[op.rdhi()] = (res >> 32) as u32;
+    cpu.reg[op.rdlo()] = res as u32;
+    if op.s() {
+        cpu.reg.cpsr.set_n(res & (1 << 63) != 0);
+        cpu.reg.cpsr.set_z(res == 0);
+    }
+    DispatchRes::RetireOk
+}
+
+pub fn smlal(cpu: &mut Cpu, op: SignedMlBits) -> DispatchRes {
+    let product = (cpu.reg[op.rm()] as i32 as i64)
+        .wrapping_mul(cpu.reg[op.rn()] as i32 as i64) as u64;
+    let existing = ((cpu.reg[op.rdhi()] as u64) << 32) | cpu.reg[op.rdlo()] as u64;
+    let res = existing.wrapping_add(product);
+    cpu.reg[op.rdhi()] = (res >> 32) as u32;
+    cpu.reg[op.rdlo()] = res as u32;
+    if op.s() {
+        cpu.reg.cpsr.set_n(res & (1 << 63) != 0);
+        cpu.reg.cpsr.set_z(res == 0);
+    }
+    DispatchRes::RetireOk
+}
+
 pub fn umull(cpu: &mut Cpu, op: SignedMlBits) -> DispatchRes {
     let rm_val = cpu.reg[op.rm()] as u64;
     let rn_val = cpu.reg[op.rn()] as u64;
@@ -63,6 +89,13 @@ pub fn umlal(cpu: &mut Cpu, op: SignedMlBits) -> DispatchRes {
         cpu.reg.cpsr.set_n((res_hi & 0x8000_0000) != 0);
         cpu.reg.cpsr.set_z((res_hi == 0) && (res_lo == 0));
     }
+    DispatchRes::RetireOk
+}
+
+pub fn smulbb(cpu: &mut Cpu, op: SmulbbBits) -> DispatchRes {
+    let lhs = (cpu.reg[op.rm()] >> if op.m() { 16 } else { 0 }) as i16 as i32;
+    let rhs = (cpu.reg[op.rn()] >> if op.n() { 16 } else { 0 }) as i16 as i32;
+    cpu.reg[op.rd()] = lhs.wrapping_mul(rhs) as u32;
     DispatchRes::RetireOk
 }
 

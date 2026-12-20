@@ -7,9 +7,9 @@ use crate::interp::DispatchRes;
 
 pub fn sign_extend(x: u32, source_bits: i32, dest_bits: i32) -> i32 {
     if ((x as i32 >> (source_bits - 1)) & 1) != 0 {
-        x as i32 | ((1 << dest_bits)-(1 << source_bits))
-    } else { 
-        x as i32 
+        x as i32 | (((1i64 << dest_bits) - (1i64 << source_bits)) as i32)
+    } else {
+        x as i32
     }
 }
 

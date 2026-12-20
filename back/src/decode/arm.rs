@@ -430,7 +430,7 @@ impl ArmInst {
             ArmInst::LdrdImm        => Box::new(LsSignedImmBits(bits)) as Box<dyn xDisplay>,
             ArmInst::LdrbImm        => Box::new(LsImmBits(bits)) as Box<dyn xDisplay>,
             ArmInst::LdrsbImm       => Box::new(LsSignedImmBits(bits)) as Box<dyn xDisplay>,
-            ArmInst::LdrshImm       => Box::new(LsSignedRegBits(bits)) as Box<dyn xDisplay>,
+            ArmInst::LdrshImm       => Box::new(LsSignedImmBits(bits)) as Box<dyn xDisplay>,
             ArmInst::LdrReg         => Box::new(LsRegBits(bits)) as Box<dyn xDisplay>,
             ArmInst::LdrbReg        => Box::new(LsRegBits(bits)) as Box<dyn xDisplay>,
             ArmInst::LdrhReg        => Box::new(LsSignedRegBits(bits)) as Box<dyn xDisplay>,

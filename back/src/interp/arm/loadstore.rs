@@ -119,6 +119,41 @@ pub fn ldrsb_reg(cpu: &mut Cpu, op: LsSignedRegBits) -> DispatchRes {
     DispatchRes::RetireOk
 }
 
+pub fn ldrsh_imm(cpu: &mut Cpu, op: LsSignedImmBits) -> DispatchRes {
+    if op.rt() == 15 {
+        return DispatchRes::FatalErr(anyhow!("ldrsh can not use PC as destination register"));
+    }
+    let offset = (op.imm4h() << 4) | op.imm4l();
+    let (addr, wb_addr) = match do_amode(cpu.reg[op.rn()], offset, op.u(), op.p(), op.w()) {
+        Ok(val) => val,
+        Err(reason) => { return DispatchRes::FatalErr(reason); }
+    };
+    let value = match cpu.read16(addr) {
+        Ok(val) => val,
+        Err(reason) => { return DispatchRes::FatalErr(reason); }
+    };
+    cpu.reg[op.rn()] = wb_addr;
+    cpu.reg[op.rt()] = sign_extend(value as u32, 16, 32) as u32;
+    DispatchRes::RetireOk
+}
+
+pub fn ldrsh_reg(cpu: &mut Cpu, op: LsSignedRegBits) -> DispatchRes {
+    if op.rt() == 15 {
+        return DispatchRes::FatalErr(anyhow!("ldrsh can not use PC as destination register"));
+    }
+    let (addr, wb_addr) = match do_amode(cpu.reg[op.rn()], cpu.reg[op.rm()], op.u(), op.p(), op.w()) {
+        Ok(val) => val,
+        Err(reason) => { return DispatchRes::FatalErr(reason); }
+    };
+    let value = match cpu.read16(addr) {
+        Ok(val) => val,
+        Err(reason) => { return DispatchRes::FatalErr(reason); }
+    };
+    cpu.reg[op.rn()] = wb_addr;
+    cpu.reg[op.rt()] = sign_extend(value as u32, 16, 32) as u32;
+    DispatchRes::RetireOk
+}
+
 pub fn ldrh_imm(cpu: &mut Cpu, op: LsSignedImmBits) -> DispatchRes {
     assert_ne!(op.rt(), 15);
     let offset = (op.imm4h() << 4) | op.imm4l();
@@ -514,6 +549,66 @@ pub fn ldmda(cpu: &mut Cpu, op: LsMultiBits) -> DispatchRes {
     } else {
         DispatchRes::RetireOk
     }
+}
+
+
+pub fn ldmdb(cpu: &mut Cpu, op: LsMultiBits) -> DispatchRes {
+    assert_ne!(op.rn(), 15);
+    let reglist = op.register_list();
+    let mut addr = cpu.reg[op.rn()].wrapping_sub(reglist.count_ones() * 4);
+    let wb_addr = addr;
+
+    let mut branch = false;
+    for i in 0..16 {
+        if (reglist & (1 << i)) != 0 {
+            let value = match cpu.read32(addr) {
+                Ok(val) => val,
+                Err(reason) => {
+                    return DispatchRes::FatalErr(reason);
+                }
+            };
+            if i == 15 {
+                cpu.reg.cpsr.set_thumb(value & 1 != 0);
+                cpu.write_exec_pc(value & 0xfffffffe);
+                branch = true;
+            } else {
+                cpu.reg[i as u32] = value;
+            }
+            addr = addr.wrapping_add(4);
+        }
+    }
+    if op.w() {
+        cpu.reg[op.rn()] = wb_addr;
+    }
+
+    if branch {
+        DispatchRes::RetireBranch
+    } else {
+        DispatchRes::RetireOk
+    }
+}
+
+
+pub fn stmda(cpu: &mut Cpu, op: LsMultiBits) -> DispatchRes {
+    assert_ne!(op.rn(), 15);
+    let reglist = op.register_list();
+    let len = reglist.count_ones() * 4;
+    let mut addr = cpu.reg[op.rn()].wrapping_sub(len).wrapping_add(4);
+    let wb_addr = cpu.reg[op.rn()].wrapping_sub(len);
+
+    for i in 0..16 {
+        if (reglist & (1 << i)) != 0 {
+            let value = if i == 15 { cpu.read_exec_pc() } else { cpu.reg[i as u32] };
+            if let Err(reason) = cpu.write32(addr, value) {
+                return DispatchRes::FatalErr(reason);
+            }
+            addr = addr.wrapping_add(4);
+        }
+    }
+    if op.w() {
+        cpu.reg[op.rn()] = wb_addr;
+    }
+    DispatchRes::RetireOk
 }
 
 
