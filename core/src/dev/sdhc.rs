@@ -257,6 +257,10 @@ impl SDInterface {
             device,
         };
         new.init_hwinit_regs();
+        if slot == SdhcSlot::Sd1 {
+            new.insert_raised = true;
+            new.setreg(SDRegisters::PresentState, (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19));
+        }
         debug!(target: slot.log_target(), "SD Interface Initialized");
         new
     }
@@ -267,7 +271,12 @@ impl SDInterface {
         const SD_BASE_CLK_10MHZ: u32 = 10 << 8;
         const DMA_SUPPORT: u32 = 1 << 22;
         const TIMEOUT_CLK_10MHZ: u32 = 10 | (1 << 6);
-        self.raw_write(SDRegisters::Capabilities.base_offset(), VOLTAGE_SUPPORT_3_3V | SD_BASE_CLK_10MHZ | DMA_SUPPORT | TIMEOUT_CLK_10MHZ);
+        const TIMEOUT_CLK_WLAN: u32 = 48;
+        let timeout_clock = match self.slot {
+            SdhcSlot::Sd0 => TIMEOUT_CLK_10MHZ,
+            SdhcSlot::Sd1 => TIMEOUT_CLK_WLAN,
+        };
+        self.raw_write(SDRegisters::Capabilities.base_offset(), VOLTAGE_SUPPORT_3_3V | SD_BASE_CLK_10MHZ | DMA_SUPPORT | timeout_clock);
         // Maximum Current Capabilities Register
         const CURRENT_CAP_3_3V_MAX: u32 = 0xff;
         self.raw_write(SDRegisters::MaxCurrentCapabilities.base_offset(), CURRENT_CAP_3_3V_MAX);
@@ -404,12 +413,18 @@ impl SDInterface {
                     error!(target: self.slot.log_target(), "Software wrote to the BufferDataPort but there is no non-DMA write transaction.");
                     // intentionally drop the write here
                 }
-                else if self.take_pio_word().is_none() {
+                else if let Some(count) = self.take_pio_word() {
+                    let bytes = match self.slot {
+                        SdhcSlot::Sd0 => new.to_be_bytes(),
+                        SdhcSlot::Sd1 => new.to_le_bytes(),
+                    };
+                    if let Err(e) = self.device.write_data(&bytes[..count]) {
+                        error!(target: self.slot.log_target(), "BufferDataPort write failed: {e:#}");
+                    }
+                }
+                else {
                     // The driver overran the block; drop the write.
                     error!(target: self.slot.log_target(), "Software wrote past the end of the current block.");
-                }
-                else if let Err(e) = self.device.write_data(&new.to_be_bytes()) {
-                    error!(target: self.slot.log_target(), "BufferDataPort write failed: {e:#}");
                 }
             },
             SDRegisters::SystemAddress => {
@@ -500,6 +515,28 @@ impl SDInterface {
     fn interrupt_signaled(&self) -> bool {
         self.raw_read(SDRegisters::NormalIntStatus.base_offset())
             & self.raw_read(SDRegisters::NormalIntSignalEnable.base_offset()) != 0
+    }
+    fn sync_wifi_interrupt(&mut self) {
+        const CARD_INTERRUPT: u32 = 1 << 8;
+        if self.slot != SdhcSlot::Sd1 {
+            return;
+        }
+
+        let pending = self.device.interrupt_pending() && self.status_enabled(CARD_INTERRUPT);
+        let status = self.raw_read(SDRegisters::NormalIntStatus.base_offset());
+        let status = if pending { status | CARD_INTERRUPT } else { status & !CARD_INTERRUPT };
+        self.raw_write(SDRegisters::NormalIntStatus.base_offset(), status);
+        self.pending_interrupt_flags &= !CARD_INTERRUPT;
+        if pending {
+            let slot_status = self.raw_read(SDRegisters::SlotIntStatus.base_offset()) & 0xffff;
+            self.setreg(SDRegisters::SlotIntStatus, slot_status | 1);
+        }
+    }
+    fn wifi_interrupt_signaled(&self) -> bool {
+        const CARD_INTERRUPT: u32 = 1 << 8;
+        self.slot == SdhcSlot::Sd1
+            && self.raw_read(SDRegisters::NormalIntStatus.base_offset()) & CARD_INTERRUPT != 0
+            && self.signal_enabled(CARD_INTERRUPT)
     }
     fn do_pending_ints(&mut self) -> bool {
         if self.pending_interrupt_flags == 0 {
@@ -644,11 +681,14 @@ impl SDInterface {
     fn blocks_remaining(&self) -> u32 {
         self.raw_read(SDRegisters::BlockCount.base_offset() & 0xffff_fffc) >> 16
     }
-    fn take_pio_word(&self) -> Option<()> {
+    fn take_pio_word(&self) -> Option<usize> {
         let left = self.block_bytes_left.load(Ordering::Relaxed);
-        let remaining = left.checked_sub(4)?;
-        self.block_bytes_left.store(remaining, Ordering::Relaxed);
-        Some(())
+        if left == 0 {
+            return None;
+        }
+        let count = left.min(4);
+        self.block_bytes_left.store(left - count, Ordering::Relaxed);
+        Some(count as usize)
     }
     fn buffer_ready(&mut self, dir: TxDir) -> bool {
         let blocks_remaining = self.blocks_remaining();
@@ -772,22 +812,35 @@ impl MmioDeviceMultiWidth for SDInterface {
                 }
             }
         }
+        self.sync_wifi_interrupt();
+        if send_task.is_none() && self.wifi_interrupt_signaled() {
+            send_task = Some(BusTask::SDHC(self.slot, SDHCTask::RaiseInt));
+        }
         return Ok(send_task);
     }
 }
 
 impl SDInterface {
     fn read_buffer_data_port(&self) -> anyhow::Result<BusPacket> {
+        if self.slot == SdhcSlot::Sd1 && self.tx == TransferState::Pio(TxDir::Write) {
+            // WL implements two-byte writes as a 32-bit read-modify-write.
+            // This read does not consume any of the outbound transfer.
+            return Ok(BusPacket::Word(self.raw_read(SDRegisters::BufferDataPort.base_offset())));
+        }
         if self.tx != TransferState::Pio(TxDir::Read) {
             error!(target: self.slot.log_target(), "Software tried reading the BufferDataPort but there is no non-DMA read transaction.");
             return Ok(BusPacket::Word(self.raw_read(SDRegisters::BufferDataPort.base_offset())));
         }
-        if self.take_pio_word().is_none() {
+        let Some(count) = self.take_pio_word() else {
             bail!("SDHC read past the end of the current block");
-        }
+        };
         let mut buf = [0u8; 4];
-        self.device.read_data(&mut buf)?;
-        Ok(BusPacket::Word(u32::from_be_bytes(buf)))
+        self.device.read_data(&mut buf[..count])?;
+        let word = match self.slot {
+            SdhcSlot::Sd0 => u32::from_be_bytes(buf),
+            SdhcSlot::Sd1 => u32::from_le_bytes(buf),
+        };
+        Ok(BusPacket::Word(word))
     }
 }
 
@@ -799,13 +852,17 @@ impl Bus {
         }
     }
     fn sdhc_schedule(&mut self, slot: SdhcSlot, task: SDHCTask) {
+        let delay = match slot {
+            SdhcSlot::Sd0 => IO_POLL_INTERVAL,
+            SdhcSlot::Sd1 => 1,
+        };
         self.tasks.push(Task {
             access: AccessContext {
                 requester: Requester::Soc,
                 privilege: None
             },
             kind: BusTask::SDHC(slot, task),
-            target_cycle: self.cycle + IO_POLL_INTERVAL,
+            target_cycle: self.cycle + delay,
         });
     }
     pub(crate) fn handle_task_sdhc(&mut self, _access: AccessContext, slot: SdhcSlot, task: SDHCTask) {
@@ -889,6 +946,12 @@ impl Bus {
                     self.hlwd.irq.assert(irq, &mut self.hlwd.pi);
                 }
             },
+        }
+        if slot == SdhcSlot::Sd1 {
+            self.sdhc(slot).sync_wifi_interrupt();
+            if self.sdhc(slot).wifi_interrupt_signaled() {
+                self.hlwd.irq.assert(irq, &mut self.hlwd.pi);
+            }
         }
     }
 }

@@ -94,6 +94,13 @@ impl SdDevice {
         }
     }
 
+    pub(super) fn interrupt_pending(&self) -> bool {
+        match self {
+            Self::Card(_) => false,
+            Self::Sdio(d) => d.interrupt_pending(),
+        }
+    }
+
     pub(super) fn command(&mut self, cmd: Command, arg: u32) -> CmdRes {
         match self {
             Self::Card(c) => c.command(cmd, arg),
