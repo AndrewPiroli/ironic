@@ -237,40 +237,6 @@ impl InterpBackend {
         }
     }
 
-    /// Patch containing a call to ThreadCancel()
-    const THREAD_CANCEL_PATCH: [u8; 0x8] = [
-        // e6000050 .word   0xe6000050
-        0xe6, 0x00, 0x00, 0x50,
-        // e12fff1e bx      lr
-        0xe1, 0x2f, 0xff, 0x1e,
-    ];
-
-    /// Skyeye intentionally kills a bunch of threads, specifically NCD, KD,
-    /// WL, and WD; presumably to avoid having to deal with emulating WLAN.
-    pub fn hotpatch_check(&mut self) -> anyhow::Result<()> {
-        use ironic_core::cpu::mmu::prim::{TLBReq, Access};
-        if self.boot_status == BootStatus::IOSKernel {
-            let pc = self.cpu.read_fetch_pc();
-            let vaddr = match pc {
-                0x13d9_0024 | // NCD
-                0x13db_0024 | // KD
-                0x13ed_0024 | // WL
-                0x13eb_0024 => Some(pc), // WD
-                _ => None
-            };
-            if let Some(vaddr) = vaddr {
-                let paddr = self.cpu.translate(
-                    TLBReq::new(vaddr, Access::Debug)
-                )?;
-                info!(target: "Other", "DBG hotpatching module entrypoint {paddr:08x}");
-                info!(target: "Other", "{:?}", self.cpu.reg);
-                self.bus.write().patch_code(paddr,
-                    &Self::THREAD_CANCEL_PATCH)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Do a single step of the CPU.
     pub fn cpu_step(&mut self) -> CpuRes {
         use std::sync::atomic::Ordering::Relaxed;
@@ -459,12 +425,6 @@ impl Backend for InterpBackend {
             //     error!(target: "Other", "100Mc took {}ms", diff.checked_duration_since(timer).unwrap().as_millis());
             //     timer = Instant::now();
             // }
-
-            // Before each CPU step, check if we need to patch any close code
-            // I'm ok swallowing the possible Err result here because the only way this can error is
-            // failing to translate the address the PC is at. This is obviously very rare, and in
-            // the case it does happen we will know very soon anyway.
-            self.hotpatch_check().unwrap_or_default();
 
             let res = self.cpu_step();
             match res {
