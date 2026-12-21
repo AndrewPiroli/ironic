@@ -47,7 +47,7 @@ const SRON_MIRROR_ENABLED: u8 = 1 << 1;
 
 /// Memory attached to the system bus, with independent locks for each bank.
 pub struct SystemMemories {
-    pub mrom: RwLock<Boot0>,
+    pub mrom: Boot0,
     pub sram0: RwLock<BigEndianMemory>,
     pub sram1: RwLock<BigEndianMemory>,
     pub mem1: RwLock<BigEndianMemory>,
@@ -60,7 +60,7 @@ pub struct SystemMemories {
 impl SystemMemories {
     pub fn new(boot0: &Path) -> Self {
         Self {
-            mrom: RwLock::new(Boot0::new(boot0)),
+            mrom: Boot0::new(boot0),
             sram0: RwLock::new(BigEndianMemory::new(0x0001_0000)),
             sram1: RwLock::new(BigEndianMemory::new(0x0001_0000)),
             mem1: RwLock::new(BigEndianMemory::new(0x0180_0000)),

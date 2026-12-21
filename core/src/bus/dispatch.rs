@@ -13,7 +13,7 @@ use crate::mem::BigEndianMemory;
 impl SystemMemories {
     fn with_memory<R>(&self, dev: MemDevice, f: impl FnOnce(&BigEndianMemory) -> R) -> R {
         match dev {
-            MemDevice::MaskRom => f(&self.mrom.read()),
+            MemDevice::MaskRom => f(&self.mrom),
             MemDevice::Sram0 => f(&self.sram0.read()),
             MemDevice::Sram1 => f(&self.sram1.read()),
             MemDevice::Mem1 => f(&self.mem1.read()),
@@ -23,7 +23,7 @@ impl SystemMemories {
 
     fn with_memory_mut<R>(&self, dev: MemDevice, f: impl FnOnce(&mut BigEndianMemory) -> R) -> R {
         match dev {
-            MemDevice::MaskRom => f(&mut self.mrom.write()),
+            MemDevice::MaskRom => unreachable!("Can not write to mask ROM."),
             MemDevice::Sram0 => f(&mut self.sram0.write()),
             MemDevice::Sram1 => f(&mut self.sram1.write()),
             MemDevice::Mem1 => f(&mut self.mem1.write()),
