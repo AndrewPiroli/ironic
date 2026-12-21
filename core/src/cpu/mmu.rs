@@ -6,8 +6,7 @@ use crate::cpu::mmu::prim::*;
 use crate::cpu::Cpu;
 use crate::bus::Bus;
 use crate::bus::prim::Requester;
-use crate::bus::decode::{decode_ram_addr, mem1_oob};
-use crate::bus::prim::{Device, MemDevice};
+use crate::bus::prim::Device;
 
 use parking_lot::RawRwLock;
 use parking_lot::lock_api::RwLockReadGuard;
@@ -23,95 +22,54 @@ pub(crate) struct Translation {
 impl Cpu {
     pub fn read32(&self, addr: u32) -> anyhow::Result<u32> {
         let paddr = self.translate(TLBReq::new(addr, Access::Read))?;
-        if let Some(handle) = decode_ram_addr(paddr) {
-            let off = (paddr & handle.mask) as usize;
-            return match handle.dev {
-                Device::Mem(MemDevice::Mem1) => {
-                    if mem1_oob(off, 4) { return Ok(0xffff_ffff); }
-                    Ok(self.mem1.read().read::<u32>(off)?)
-                },
-                Device::Mem(MemDevice::Mem2) => Ok(self.mem2.read().read::<u32>(off)?),
-                _ => unreachable!(),
-            };
+        if let Some(handle) = self.memories.decode_mem_addr(paddr) {
+            let Device::Mem(dev) = handle.dev else { unreachable!() };
+            return self.memories.read(dev, (paddr & handle.mask) as usize);
         }
-        let res = self.bus.read().read32(Requester::Arm, paddr)?;
-        Ok(res)
+        self.bus.read().read32(Requester::Arm, paddr)
     }
+
     pub fn read16(&self, addr: u32) -> anyhow::Result<u16> {
         let paddr = self.translate(TLBReq::new(addr, Access::Read))?;
-        if let Some(handle) = decode_ram_addr(paddr) {
-            let off = (paddr & handle.mask) as usize;
-            return match handle.dev {
-                Device::Mem(MemDevice::Mem1) => {
-                    if mem1_oob(off, 2) { return Ok(0xffff); }
-                    Ok(self.mem1.read().read::<u16>(off)?)
-                },
-                Device::Mem(MemDevice::Mem2) => Ok(self.mem2.read().read::<u16>(off)?),
-                _ => unreachable!(),
-            };
+        if let Some(handle) = self.memories.decode_mem_addr(paddr) {
+            let Device::Mem(dev) = handle.dev else { unreachable!() };
+            return self.memories.read(dev, (paddr & handle.mask) as usize);
         }
-        let res = self.bus.read().read16(Requester::Arm, paddr)?;
-        Ok(res)
+        self.bus.read().read16(Requester::Arm, paddr)
     }
+
     pub fn read8(&self, addr: u32) -> anyhow::Result<u8> {
         let paddr = self.translate(TLBReq::new(addr, Access::Read))?;
-        if let Some(handle) = decode_ram_addr(paddr) {
-            let off = (paddr & handle.mask) as usize;
-            return match handle.dev {
-                Device::Mem(MemDevice::Mem1) => {
-                    if mem1_oob(off, 1) { return Ok(0xff); }
-                    Ok(self.mem1.read().read::<u8>(off)?)
-                },
-                Device::Mem(MemDevice::Mem2) => Ok(self.mem2.read().read::<u8>(off)?),
-                _ => unreachable!(),
-            };
+        if let Some(handle) = self.memories.decode_mem_addr(paddr) {
+            let Device::Mem(dev) = handle.dev else { unreachable!() };
+            return self.memories.read(dev, (paddr & handle.mask) as usize);
         }
-        let res = self.bus.read().read8(Requester::Arm, paddr)?;
-        Ok(res)
+        self.bus.read().read8(Requester::Arm, paddr)
     }
 
     pub fn write32(&mut self, addr: u32, val: u32) -> anyhow::Result<()> {
         let paddr = self.translate(TLBReq::new(addr, Access::Write))?;
-        if let Some(handle) = decode_ram_addr(paddr) {
-            let off = (paddr & handle.mask) as usize;
-            return match handle.dev {
-                Device::Mem(MemDevice::Mem1) => {
-                    if mem1_oob(off, 4) { return Ok(()); }
-                    self.mem1.write().write::<u32>(off, val)
-                },
-                Device::Mem(MemDevice::Mem2) => self.mem2.write().write::<u32>(off, val),
-                _ => unreachable!(),
-            };
+        if let Some(handle) = self.memories.decode_mem_addr(paddr) {
+            let Device::Mem(dev) = handle.dev else { unreachable!() };
+            return self.memories.write(dev, (paddr & handle.mask) as usize, val);
         }
         self.bus.write().write32(Requester::Arm, paddr, val)
     }
+
     pub fn write16(&mut self, addr: u32, val: u32) -> anyhow::Result<()> {
         let paddr = self.translate(TLBReq::new(addr, Access::Write))?;
-        if let Some(handle) = decode_ram_addr(paddr) {
-            let off = (paddr & handle.mask) as usize;
-            return match handle.dev {
-                Device::Mem(MemDevice::Mem1) => {
-                    if mem1_oob(off, 2) { return Ok(()); }
-                    self.mem1.write().write::<u16>(off, val as u16)
-                },
-                Device::Mem(MemDevice::Mem2) => self.mem2.write().write::<u16>(off, val as u16),
-                _ => unreachable!(),
-            };
+        if let Some(handle) = self.memories.decode_mem_addr(paddr) {
+            let Device::Mem(dev) = handle.dev else { unreachable!() };
+            return self.memories.write(dev, (paddr & handle.mask) as usize, val as u16);
         }
         self.bus.write().write16(Requester::Arm, paddr, val as u16)
     }
+
     pub fn write8(&mut self, addr: u32, val: u32) -> anyhow::Result<()> {
         let paddr = self.translate(TLBReq::new(addr, Access::Write))?;
-        if let Some(handle) = decode_ram_addr(paddr) {
-            let off = (paddr & handle.mask) as usize;
-            return match handle.dev {
-                Device::Mem(MemDevice::Mem1) => {
-                    if mem1_oob(off, 1) { return Ok(()); }
-                    self.mem1.write().write::<u8>(off, val as u8)
-                },
-                Device::Mem(MemDevice::Mem2) => self.mem2.write().write::<u8>(off, val as u8),
-                _ => unreachable!(),
-            };
+        if let Some(handle) = self.memories.decode_mem_addr(paddr) {
+            let Device::Mem(dev) = handle.dev else { unreachable!() };
+            return self.memories.write(dev, (paddr & handle.mask) as usize, val as u8);
         }
         self.bus.write().write8(Requester::Arm, paddr, val as u8)
     }
@@ -195,10 +153,14 @@ impl Cpu {
 
     /// Translate a virtual address into a physical address.
     pub fn translate(&self, req: TLBReq) -> anyhow::Result<u32> {
+        Ok(self.translate_full(req)?.paddr)
+    }
+
+    pub(crate) fn translate_full(&self, req: TLBReq) -> anyhow::Result<Translation> {
         if !self.p15.c1_ctrl.mmu_enabled() {
-            return Ok(req.vaddr.0);
+            return Ok(Translation { paddr: req.vaddr.0, cacheable: true });
         }
-        Ok(self.translate_with_bus(req, &self.bus.read())?.paddr)
+        self.translate_with_bus(req, &self.bus.read())
     }
 
     pub(crate) fn translate_with_bus(&self, req: TLBReq, bus: &RwLockReadGuard<'_, RawRwLock, Bus>) -> anyhow::Result<Translation> {

@@ -564,7 +564,7 @@ impl Bus {
     }
 
     pub fn dump_xfb(&self) -> Box<[u8]> {
-        self.hlwd.vi.dump_xfb(&self.mem1.read().data, &self.mem2.read().data)
+        self.hlwd.vi.dump_xfb(&self.memories.mem1.read().data, &self.memories.mem2.read().data)
     }
 }
 

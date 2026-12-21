@@ -169,12 +169,12 @@ impl Cpu {
         }
 
         // refresh everything and fetch the instr the long way
-        let bus = self.bus.read();
-        let translation = self.translate_with_bus(TLBReq::new(addr, Access::Read), &bus)?;
+        let translation = self.translate_full(TLBReq::new(addr, Access::Read))?;
         let paddr = translation.paddr;
 
-        let memory: Option<[u8; N]> = bus.fetch_memory(paddr, N, |b| b.try_into().unwrap());
-        if !enabled || !translation.cacheable || memory.is_none() {
+        let memory: Option<[u8; N]> = self.memories.fetch_memory(paddr, N, |b| b.try_into().unwrap());
+        let Some(mut result) = memory else {
+            let bus = self.bus.read();
             let mut bytes = [0; N];
             match N {
                 2 => bytes.copy_from_slice(&bus.read16(Requester::Arm, paddr)?.to_be_bytes()),
@@ -182,9 +182,10 @@ impl Cpu {
                 _ => unreachable!(),
             }
             return Ok(bytes);
+        };
+        if !enabled || !translation.cacheable {
+            return Ok(result);
         }
-
-        let mut result: [u8; N] = memory.unwrap();
         let mut offset = 0;
         while offset < N {
             let Some(vaddr) = addr.checked_add(offset as u32) else {
@@ -200,7 +201,7 @@ impl Cpu {
             // extra safe o7
             if addr >> 12 != vaddr >> 12 {
                 let matches = self
-                    .translate_with_bus(TLBReq::new(vaddr, Access::Read), &bus)
+                    .translate_full(TLBReq::new(vaddr, Access::Read))
                     .is_ok_and(|next| next.cacheable && next.paddr == physical);
                 if !matches {
                     offset += count;
@@ -208,8 +209,8 @@ impl Cpu {
                 }
             }
 
-            if let Some(bytes) = bus.line_for_instr(physical & !(LINE_SIZE as u32 - 1)) {
-                if bus.same_fetchable_memory(paddr, physical, offset) {
+            if let Some(bytes) = self.memories.line_for_instr(physical & !(LINE_SIZE as u32 - 1)) {
+                if self.memories.same_fetchable_memory(paddr, physical, offset) {
                     let line = self.p15.icache.line(vaddr);
                     if !line.valid || line.tag != tag { // fill cache
                         line.tag = tag;
