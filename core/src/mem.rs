@@ -94,22 +94,20 @@ impl BigEndianMemory {
     pub fn from_file(filename: &Path, write_option: WriteOption) -> anyhow::Result<Self> {
         use anyhow::Context;
         let mut hash: Option<u32> = None;
-        let f = std::fs::OpenOptions::new().read(true).write(matches!(write_option, WriteOption::WriteBack)).open(filename)
+        let mut f = std::fs::OpenOptions::new().read(true).write(matches!(write_option, WriteOption::WriteBack)).open(filename)
             .with_context(|| format!("Failed to open file at {} for memory initialization", filename.display()))?;
-        let track_writes;
+        let track_writes = matches!(write_option, WriteOption::Overlay);
         let data = match write_option {
             WriteOption::WriteBack => unsafe {
-                track_writes = false;
                 BackingMem::Mapped(MmapOptions::new().map_mut(&f)?)
             },
             WriteOption::Overlay | WriteOption::None => unsafe {
-                track_writes = matches!(write_option, WriteOption::Overlay);
                 match MmapOptions::new().map_copy(&f) {
                     Ok(m) => BackingMem::Mapped(m),
                     Err(e) => {
                         error!(target: "Other", "mmaping {} failed {e}, falling back to copy. ", filename.display());
-                        drop(f);
-                        let data = std::fs::read(filename)?;
+                        let mut data = Vec::new();
+                        f.read_to_end(&mut data)?;
                         BackingMem::Local(data.into_boxed_slice())
                     },
                 }
