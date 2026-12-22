@@ -41,7 +41,7 @@ impl Transmit {
         };
 
         if self.data.len() < HEADER_SIZE + PLCP_SIZE {
-            log::warn!(target: "SDHC::sd1",
+            log::debug!(target: "SDHC::sd1",
                 "Short WiFi transmit record: {} bytes", self.data.len());
         }
 

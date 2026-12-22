@@ -4,7 +4,7 @@ use crate::bus::mmio::*;
 use crate::bus::task::*;
 
 use anyhow::bail;
-use log::{error, warn, info};
+use log::{error, warn, info, debug};
 use std::path::Path;
 
 /// One-time programmable [fused] memory.
@@ -38,7 +38,7 @@ impl TimerInterface {
             self.timer += 1;
             self.cpu_cycle_prev = current_cpu_cycle;
             if self.timer == self.alarm {
-                info!(target: "HLWD", "alarm IRQ {:08x}", self.timer);
+                debug!(target: "HLWD", "alarm IRQ {:08x}", self.timer);
                 return true;
             } else {
                 return false;
@@ -380,7 +380,7 @@ impl MmioDevice for Hollywood {
             0x000..=0x00c => self.ipc.write_handler(off, val)?,
             0x010 => self.timer.timer = val,
             0x014 => {
-                info!(target: "HLWD", "alarm={val:08x} (timer={:08x})", self.timer.timer);
+                debug!(target: "HLWD", "alarm={val:08x} (timer={:08x})", self.timer.timer);
                 self.timer.alarm = val;
             },
             0x018 => self.vi.vi1cfg = val,

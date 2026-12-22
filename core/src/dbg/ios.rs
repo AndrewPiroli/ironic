@@ -173,6 +173,10 @@ pub fn get_syscall_desc(idx: u32) -> Option<SyscallDef> {
 
 /// Resolve information about an IOS syscall and its arguments.
 pub fn log_syscall(cpu: &mut Cpu, opcd: u32) {
+    let ctx = ExecutionCtx::from(cpu.read_fetch_pc());
+    if let ExecutionCtx::UNK = ctx && !log_enabled!(target: "SYSCALL", log::Level::Debug) {
+        return;
+    }
     // Get the syscall index (and ignore some)
     let idx = (opcd & 0x00ff_ffe0) >> 5;
     let res = get_syscall_desc(idx);

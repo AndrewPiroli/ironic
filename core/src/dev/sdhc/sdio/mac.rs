@@ -172,7 +172,7 @@ impl Mac {
                         self.object_address = (self.object_address & !OBJECT_INDEX_MASK)
                             | (index & OBJECT_INDEX_MASK);
                     }
-                    mode => log::warn!(target: "SDHC::sd1",
+                    mode => log::debug!(target: "SDHC::sd1",
                         "Unsupported WiFi object increment mode {mode}"),
                 }
             }

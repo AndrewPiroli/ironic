@@ -83,7 +83,7 @@ impl Backplane {
             }
             (WIRELESS, _) => self.mac.read(offset),
             _ => {
-                log::warn!(target: "SDHC::sd1",
+                log::debug!(target: "SDHC::sd1",
                     "Unhandled WiFi backplane read: core={core}, offset={offset:03x}");
                 0
             }
@@ -99,7 +99,7 @@ impl Backplane {
                 }
             }
             (WIRELESS, _) => self.mac.write(offset, value),
-            _ => log::warn!(target: "SDHC::sd1",
+            _ => log::debug!(target: "SDHC::sd1",
                 "Unhandled WiFi backplane write: core={core}, offset={offset:03x}, value={value:08x}"),
         }
     }

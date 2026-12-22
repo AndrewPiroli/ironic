@@ -88,7 +88,7 @@ impl WiFi4318 {
             SELECT_CARD if (arg >> 16) as u16 == RELATIVE_CARD_ADDRESS => 0x0000_1e00,
             IO_RW_DIRECT => self.io_rw_direct(arg),
             _ => {
-                log::warn!(target: super::SdhcSlot::Sd1.log_target(),
+                log::debug!(target: super::SdhcSlot::Sd1.log_target(),
                     "Unsupported SDIO command {} with argument {arg:08x}", cmd.index);
                 return CmdRes { response: Some(Response::Timeout), transfer: None };
             }
@@ -183,7 +183,7 @@ impl WiFi4318 {
         };
 
         if function != BACKPLANE_FUNCTION || !(register || receive_fifo || transmit_queue.is_some()) {
-            log::warn!(target: super::SdhcSlot::Sd1.log_target(),
+            log::debug!(target: super::SdhcSlot::Sd1.log_target(),
                 "Unsupported CMD53 argument {arg:08x}");
             return CmdRes { response: Some(Response::Timeout), transfer: None };
         }
@@ -230,7 +230,7 @@ impl WiFi4318 {
         };
 
         value.unwrap_or_else(|| {
-            log::warn!(target: super::SdhcSlot::Sd1.log_target(),
+            log::debug!(target: super::SdhcSlot::Sd1.log_target(),
                 "Unhandled SDIO register read: function={function}, address={address:05x}");
             0
         })
@@ -253,7 +253,7 @@ impl WiFi4318 {
             (0, _) if FUNCTION_BLOCK_SIZE.contains(&address) => {
                 self.block_size[(address - FUNCTION_BLOCK_SIZE.start()) as usize] = value;
             }
-            _ => log::warn!(target: super::SdhcSlot::Sd1.log_target(),
+            _ => log::debug!(target: super::SdhcSlot::Sd1.log_target(),
                 "Unhandled SDIO register write: function={function}, address={address:05x}, value={value:02x}"),
         }
     }
