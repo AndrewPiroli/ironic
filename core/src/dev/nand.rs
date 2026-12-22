@@ -145,7 +145,7 @@ impl NandInterface {
             current_page: 0,
             current_poff: 0,
         };
-        let data = BigEndianMemory::from_file(filename, WriteOption::None)?;
+        let data = BigEndianMemory::from_file(filename, WriteOption::Overlay)?;
         if data.len() < NAND_SIZE {
             log::error!(target: "Other", "nand.bin incorrect size: < {NAND_SIZE}");
         }        
