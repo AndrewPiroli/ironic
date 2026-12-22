@@ -11,6 +11,7 @@ dvd.iso
 saved-writes
 perf.data
 perf.data.old
+flamegraph.svg
 *.log
 get*.sh
 *.elf
