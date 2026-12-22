@@ -81,15 +81,7 @@ impl CommandProcessor {
     }
 
     fn update_breakpoint_latch(&mut self) {
-        if self.cr & 0x0002 != 0 {
-            if self.fifo_rd_ptr == self.fifo_bp {
-                self.bp_hit = true;
-            } else {
-                self.bp_hit = false;
-            }
-        } else {
-            self.bp_hit = false;
-        }
+        self.bp_hit = self.cr & 0x0002 != 0 && self.fifo_rd_ptr == self.fifo_bp;
     }
 
     pub fn read_reg(&self, _addr: u8) -> u32 {
@@ -392,7 +384,7 @@ impl Bus {
                                 break 'opc_match;
                             }
 
-                            let len: u32 = self.gx_fifo_read(1, 2)? as u32 + 1;
+                            let len: u32 = self.gx_fifo_read(1, 2)? + 1;
                             if self.hlwd.gx.cp.fifo_rw_distance < 1 + 2 + 2 + (4 * len) {
                                 needed = (1 + 2 + 2 + (4 * len)) - self.hlwd.gx.cp.fifo_rw_distance;
                                 break 'opc_match;
@@ -459,11 +451,11 @@ impl Bus {
                                     break 'opc_match;
                                 }
 
-                                let num_vtx = self.gx_fifo_read(1, 2)? as u32;
+                                let num_vtx = self.gx_fifo_read(1, 2)?;
 
                                 let prim_type = match GxPrimType::try_from(prim_type_raw) {
                                     Ok(prim_type) => prim_type,
-                                    Err(prim_type) => bail!("Unknown GX primitive type {:x}", prim_type as u8),
+                                    Err(prim_type) => bail!("Unknown GX primitive type {:x}", prim_type),
                                 };
 
                                 let vtx_size = self.hlwd.gx.cp.vertex_size(vat);
@@ -497,12 +489,12 @@ impl Bus {
                                     fifo_rw_distance={:08x}, cp.fifo_wr_ptr={:08x}, cp.fifo_base={:08x}, cp.fifo_end={:08x}, \
                                     pi.fifo_base_start={:08x}, pi.fifo_base_end={:08x}, pi.fifo_cur_write_ptr={:08x}\n\
                                     next 48 bytes from rd_ptr: {dump}",
-                                    opc as u8, rd_ptr, self.gx_fifo_addr(0),
+                                    opc, rd_ptr, self.gx_fifo_addr(0),
                                     self.hlwd.gx.cp.fifo_rw_distance, self.hlwd.gx.cp.fifo_wr_ptr,
                                     self.hlwd.gx.cp.fifo_base, self.hlwd.gx.cp.fifo_end,
                                     self.hlwd.pi.fifo_base_start, self.hlwd.pi.fifo_base_end, self.hlwd.pi.fifo_cur_write_ptr,
                                 );
-                                bail!("Unknown GX opcode {:x}", opc as u8);
+                                bail!("Unknown GX opcode {:x}", opc);
                             },
                         }
                     }
@@ -523,10 +515,7 @@ impl Bus {
 }
 impl MmioDeviceMultiWidth for CommandProcessor {
     fn read8(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
-        let _val = match off {
-            _ => bail!("CP 8-bit read to undefined offset {off:x}"),
-        };
-        //Ok(BusPacket::Byte(val))
+        bail!("CP 8-bit read to undefined offset {off:x}")
     }
     fn read16(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
         let val = match off {
@@ -574,10 +563,7 @@ impl MmioDeviceMultiWidth for CommandProcessor {
         Ok(BusPacket::Word(val))
     }
     fn write8(&mut self, _access: AccessContext, off: usize, _val: u8) -> anyhow::Result<Option<BusTask>> {
-        match off {
-            _ => bail!("CP 8-bit write to undefined offset {off:x}"),
-        };
-        //Ok(None)
+        bail!("CP 8-bit write to undefined offset {off:x}")
     }
     fn write16(&mut self, _access: AccessContext, off: usize, val: u16) -> anyhow::Result<Option<BusTask>> {
         match off {
@@ -687,7 +673,7 @@ impl Bus {
                 while odd % 2 == 0 {
                     odd /= 2;
                 }
-                if height % odd == 0 {
+                if height.is_multiple_of(odd) {
                     dst_lines += 1;
                 }
             }

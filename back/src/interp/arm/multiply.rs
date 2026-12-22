@@ -103,7 +103,7 @@ pub fn smlaxy(cpu: &mut Cpu, op: SmlaxyBits) -> DispatchRes {
     let operand1 = (cpu.reg[op.rn()] >> if op.x() { 16 } else { 0 }) as i16 as i32;
     let operand2 = (cpu.reg[op.rm()] >> if op.y() { 16 } else { 0 }) as i16 as i32;
     let acc = cpu.reg[op.ra()] as i32;
-    let mul = (operand1 * operand2) as i32;
+    let mul = operand1 * operand2;
     let (res, overflow) = mul.overflowing_add(acc);
     if overflow {
         cpu.reg.cpsr.set_q(true);

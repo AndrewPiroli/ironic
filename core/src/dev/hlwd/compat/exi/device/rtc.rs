@@ -67,7 +67,7 @@ const SRAM_DEFAULT_FLAGS: u8 = 0x20 | 0x08 | 0x04;
 fn compute_sram_checksums(sram: &[u8; SRAM_SIZE as usize]) -> (u16, u16) {
     let mut checksum: u16 = 0;
     let mut checksum_inv: u16 = 0;
-    for word in sram[SRAM_OFF_RTC_BIAS..SRAM_OFF_FLAGS + 1].chunks_exact(2) {
+    for word in sram[SRAM_OFF_RTC_BIAS..SRAM_OFF_FLAGS + 1].as_chunks::<2>().0 {
         let value = u16::from_be_bytes([word[0], word[1]]);
         checksum = checksum.wrapping_add(value);
         checksum_inv = checksum_inv.wrapping_add(!value);

@@ -53,7 +53,7 @@ impl Sha1State {
 impl Sha1State {
     pub fn update(&mut self, input: &[u8]) {
         debug_assert!(input.len() & 63 == 0);
-        for chunk in input.chunks_exact(64) {
+        for chunk in input.as_chunks::<64>().0 {
             self.buf.copy_from_slice(chunk);
             self.process_message();
         }

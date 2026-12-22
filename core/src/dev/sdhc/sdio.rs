@@ -126,8 +126,8 @@ impl WiFi4318 {
                 if !buf.len().is_multiple_of(4) {
                     bail!("WiFi FIFO write length {} is not word-aligned", buf.len());
                 }
-                for word in buf.chunks_exact(4) {
-                    self.backplane.mac.write_fifo(queue, u32::from_le_bytes(word.try_into().unwrap()));
+                for word in buf.as_chunks::<4>().0 {
+                    self.backplane.mac.write_fifo(queue, u32::from_le_bytes(word.to_owned()));
                 }
             }
         }

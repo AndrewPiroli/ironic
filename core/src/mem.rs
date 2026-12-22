@@ -78,7 +78,7 @@ impl BigEndianMemory {
         }
         Ok(())
     }
-
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         match &self.data {
             BackingMem::Local(items) => items.len(),
@@ -126,14 +126,15 @@ impl BigEndianMemory {
             None
         };
         let mut res = BigEndianMemory { data, hash, overlay_writes: writes, write_index: 0, already_wrote: AtomicBool::new(true)};
-        if track_writes {
-            if let Ok((write_index, mpfs)) = BigEndianMemory::get_patchfiles(hash.unwrap()) {
-                res.write_index = write_index.checked_add(1).unwrap();
-                for mpf in mpfs {
-                    res.patch(mpf)?;
-                }
+        if track_writes 
+        && let Ok((write_index, mpfs)) = BigEndianMemory::get_patchfiles(hash.unwrap())
+        {
+            res.write_index = write_index.checked_add(1).unwrap();
+            for mpf in mpfs {
+                res.patch(mpf)?;
             }
         }
+
         Ok(res)
     }
 
@@ -194,7 +195,7 @@ impl BigEndianMemory {
         }
         let temp = std::mem::take(&mut self.overlay_writes); // Or else the subsequent calls to write_buf will double-count these writes.
         for range in patchfile.ranges {
-            debug!(target: "MEMSAVE", "Patching memory at offset {}: #{} bytes", range.offset, &range.data.len());
+            debug!(target: "MEMSAVE", "Patching memory at offset {}: #{} bytes", range.offset, range.data.len());
             self.write_buf(range.offset, &range.data)?;
         }
         self.overlay_writes = temp;
@@ -334,10 +335,10 @@ fn encode_varint<W: Write>(writer: &mut W, val: u32) -> io::Result<usize> {
     if val <= SINGLE_BYTE_MAX as _ {
         writer.write(&[val as u8])
     } else if val <= u16::MAX as _ {
-        writer.write(&[U16_BYTE])?;
+        writer.write_all(&[U16_BYTE])?;
         writer.write(&(val as u16).to_le_bytes()).map(|x| x + 1)
     } else {
-        writer.write(&[U32_BYTE])?;
+        writer.write_all(&[U32_BYTE])?;
         writer.write(&val.to_le_bytes()).map(|x| x + 1)
     }
 }
@@ -369,19 +370,19 @@ fn decode_varint<R: Read>(reader: &mut R) -> io::Result<u32> {
     const U32_BYTE: u8 = 252;
 
     let mut bytes = [0u8; 1];
-    reader.read(&mut bytes)?;
+    reader.read_exact(&mut bytes)?;
 
     match bytes[0] {
         byte @ 0..=SINGLE_BYTE_MAX => Ok(byte as u32),
         U16_BYTE => {
             let mut bytes = [0u8; 2];
-            reader.read(&mut bytes)?;
+            reader.read_exact(&mut bytes)?;
             Ok(u16::from_le_bytes(bytes) as u32)
         }
         U32_BYTE => {
             let mut bytes = [0u8; 4];
-            reader.read(&mut bytes)?;
-            Ok(u32::from_le_bytes(bytes) as u32)
+            reader.read_exact(&mut bytes)?;
+            Ok(u32::from_le_bytes(bytes))
         }
         byte => panic!("Invalid byte while reading varint: {byte}"),
     }
@@ -470,7 +471,7 @@ impl MemoryPatchFile {
 
 pub(crate) mod wrappers {
     use super::*;
-    const EMBEDDED_BOOT0: &'static [u8] = include_bytes!("../../friiboot0/boot0.bin");
+    const EMBEDDED_BOOT0: & [u8] = include_bytes!("../../friiboot0/boot0.bin");
     #[repr(transparent)]
     pub struct Boot0(pub BigEndianMemory);
     impl Boot0 {

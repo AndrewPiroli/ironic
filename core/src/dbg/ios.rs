@@ -73,7 +73,7 @@ pub fn read_string(cpu: &Cpu, ptr: u32) -> anyhow::Result<String> {
     cpu.bus.read().dma_read(crate::bus::prim::Requester::Debugger, paddr, &mut line_buf)?;
     if log_enabled!(target: "SYSCALL", log::Level::Trace) {
         let mut msg = String::new();
-        for chunk in line_buf.chunks_exact(8) {
+        for chunk in line_buf.as_chunks::<8>().0 {
             msg += &format!("{:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}\n", chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]);
         }
         trace!(target: "SYSCALL", "Line buffer dump:\n{msg}");

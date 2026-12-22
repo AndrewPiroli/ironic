@@ -76,7 +76,6 @@ pub enum BootStatus {
 /// maybe at some point it will become more efficient to let dispatched
 /// instructions return some hint to the backend (requesting that a bus cycle
 /// should be completed before the next instruction).
-
 pub struct InterpBackend {
     /// Reference to a bus (attached to memories and devices).
     pub bus: Arc<RwLock<Bus>>,
@@ -118,61 +117,49 @@ impl InterpBackend {
     /// Check if we need to update the current boot stage.
     pub fn update_boot_status(&mut self) {
         match self.boot_status {
-            BootStatus::Boot0 => {
-                if self.cpu.read_fetch_pc() == 0xfff0_0000 {
-                    if let Some(bus) = self.bus.try_read_for(Duration::new(1,0)) { // Try to detect boot1 version
-                        let boot1_otp_hash =
-                        [
-                            bus.hlwd.otp.read(0),
-                            bus.hlwd.otp.read(1),
-                            bus.hlwd.otp.read(2),
-                            bus.hlwd.otp.read(3),
-                            bus.hlwd.otp.read(4),
-                        ];
-                        let mut version = "? (unknown)";
-                        for known_versions in BOOT1_VERSIONS {
-                            if boot1_otp_hash == known_versions.0 {
-                                version = known_versions.1;
-                                break;
-                            }
+            BootStatus::Boot0 if self.cpu.read_fetch_pc() == 0xfff0_0000 => {
+                if let Some(bus) = self.bus.try_read_for(Duration::new(1,0)) { // Try to detect boot1 version
+                    let boot1_otp_hash =
+                    [
+                        bus.hlwd.otp.read(0),
+                        bus.hlwd.otp.read(1),
+                        bus.hlwd.otp.read(2),
+                        bus.hlwd.otp.read(3),
+                        bus.hlwd.otp.read(4),
+                    ];
+                    let mut version = "? (unknown)";
+                    for known_versions in BOOT1_VERSIONS {
+                        if boot1_otp_hash == known_versions.0 {
+                            version = known_versions.1;
+                            break;
                         }
-                        info!(target: "Other", "Entered boot1. Version: boot1{version}");
                     }
-                    else { // Couldn't get bus -> no problem skip it.
-                        info!(target: "Other", "Entered boot1");
-                    }
-                    self.boot_status = BootStatus::Boot1;
+                    info!(target: "Other", "Entered boot1. Version: boot1{version}");
                 }
+                else { // Couldn't get bus -> no problem skip it.
+                    info!(target: "Other", "Entered boot1");
+                }
+                self.boot_status = BootStatus::Boot1;
             }
-            BootStatus::Boot1 => {
-                if self.cpu.read_fetch_pc() == 0xfff0_0058 {
-                    info!(target: "Other", "Entered boot2 stub");
-                    self.boot_status = BootStatus::Boot2Stub;
-                }
+            BootStatus::Boot1 if self.cpu.read_fetch_pc() == 0xfff0_0058 => {
+                info!(target: "Other", "Entered boot2 stub");
+                self.boot_status = BootStatus::Boot2Stub;
             }
-            BootStatus::Boot2Stub => {
-                if self.cpu.read_fetch_pc() == 0xffff_0000 {
-                    info!(target: "Other", "Entered boot2");
-                    self.boot_status = BootStatus::Boot2;
-                }
+            BootStatus::Boot2Stub if self.cpu.read_fetch_pc() == 0xffff_0000 => {
+                info!(target: "Other", "Entered boot2");
+                self.boot_status = BootStatus::Boot2;
             }
-            BootStatus::Boot2 => {
-                if self.cpu.read_fetch_pc() == 0xffff_2224 {
-                    info!(target: "Other", "Entered kernel");
-                    self.boot_status = BootStatus::IOSKernel;
-                }
+            BootStatus::Boot2 if self.cpu.read_fetch_pc() == 0xffff_2224 => {
+                info!(target: "Other", "Entered kernel");
+                self.boot_status = BootStatus::IOSKernel;
             }
-            BootStatus::IOSKernel => {
-                if self.cpu.read_fetch_pc() == 0x0001_0000 {
-                    info!(target: "Other", "Entered foreign kernel stub");
-                    self.boot_status = BootStatus::UserKernelStub;
-                }
+            BootStatus::IOSKernel if self.cpu.read_fetch_pc() == 0x0001_0000 => {
+                info!(target: "Other", "Entered foreign kernel stub");
+                self.boot_status = BootStatus::UserKernelStub;
             }
-            BootStatus::UserKernelStub=> {
-                if self.cpu.read_fetch_pc() == 0xffff_0000 {
-                    info!(target: "Other", "Entered foreign kernel");
-                    self.boot_status = BootStatus::UserKernel;
-                }
+            BootStatus::UserKernelStub if self.cpu.read_fetch_pc() == 0xffff_0000 => {
+                info!(target: "Other", "Entered foreign kernel");
+                self.boot_status = BootStatus::UserKernel;
             },
             _ => {},
         }
@@ -185,12 +172,7 @@ impl InterpBackend {
         // On the SVC calls, r1 should contain a pointer to some buffer.
         // They might be virtual addresses, so we need to do an out-of-band
         // request to MMU code in order to resolve the actual location.
-        let paddr = match self.cpu.translate(
-            TLBReq::new(self.cpu.reg.r[1], Access::Debug)
-        ) {
-            Ok(val) => val,
-            Err(reason) => return Err(reason),
-        };
+        let paddr = self.cpu.translate(TLBReq::new(self.cpu.reg.r[1], Access::Debug))?;
 
         // Pull the buffer out of guest memory
         // Official code only sends 15 chars + null byte at a time
@@ -244,10 +226,11 @@ impl InterpBackend {
 
         // Sample the IRQ line. If the IRQ line is high and IRQs are not 
         // disabled in the CPSR, take an IRQ exception. 
-        if !self.cpu.reg.cpsr.irq_disable() && self.cpu.irq_input {
-            if let Err(reason) = self.cpu.generate_exception(ExceptionType::Irq){
-                return CpuRes::HaltEmulation(reason);
-            };
+        if !self.cpu.reg.cpsr.irq_disable()
+           && self.cpu.irq_input
+           && let Err(reason) = self.cpu.generate_exception(ExceptionType::Irq)
+        {
+            return CpuRes::HaltEmulation(reason);
         }
 
         DEBUGINFO.last_pc.store(self.cpu.read_fetch_pc(), Relaxed);
@@ -338,11 +321,10 @@ impl InterpBackend {
 
 impl Backend for InterpBackend {
     fn run(&mut self) -> anyhow::Result<()> {
-        if self.custom_kernel.is_some() {
+        if let Some(arm_kernel_filename) = &self.custom_kernel {
             // Read the user supplied kernel file
-            let filename = self.custom_kernel.as_ref().unwrap();
-            let mut kernel_bytes = fs::read(filename)
-                .map_err(|ioerr| anyhow!("Error opening kernel file: {}. Got error: {ioerr}", filename.display()))?;
+            let mut kernel_bytes = fs::read(arm_kernel_filename)
+                .map_err(|ioerr| anyhow!("Error opening kernel file: {}. Got error: {ioerr}", arm_kernel_filename.display()))?;
             let kernel_elf = elf::File::open_stream(&mut std::io::Cursor::new(&mut kernel_bytes))?;
             match validate_custom_kernel(&kernel_elf.ehdr) {
                 std::result::Result::Ok(_) => {/* We have a valid ELF (probably) */},

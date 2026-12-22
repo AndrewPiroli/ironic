@@ -109,10 +109,10 @@ impl ProcessorInterface {
     fn update_irq_lines(&mut self) {
         // Ignore Reset Switch State
         let new_output = ((self.intsr.0 & !0x0001_0000) & self.intmr.0) != 0;
-        if new_output != self.irq_output {
-            if let Some(cb) = &self.pi_irq_callback {
-                (cb.0)(new_output);
-            }
+        if new_output != self.irq_output && 
+            let Some(cb) = &self.pi_irq_callback
+        {
+            (cb.0)(new_output);
         }
         self.irq_output = new_output;
     }

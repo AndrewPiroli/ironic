@@ -800,7 +800,7 @@ impl MmioDeviceMultiWidth for SDInterface {
         debug!(target: self.slot.log_target(), "MMIO write: 0x{off:x} = 0x{val:x}");
         let old = self.raw_read(off);
         let regs = SDRegisters::get_affected_registers(off, old, val);
-        debug!(target: self.slot.log_target(), "affected registers: {:?}", &regs);
+        debug!(target: self.slot.log_target(), "affected registers: {:?}", regs);
         let mut send_task = None;
         for reg in regs {
             if let Some(task) = self.run_write_handler(reg, old, val) {

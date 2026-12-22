@@ -1,6 +1,6 @@
-/// GX Blitting Processor (BP)
-///
-/// Accessed only by GX FIFO commands by the CP
+//! GX Blitting Processor (BP)
+//!
+//! Accessed only by GX FIFO commands by the CP
 
 /// Cross-unit events that can result from a BP register write, which the
 /// caller (which has access to the rest of the GX pipeline) is responsible

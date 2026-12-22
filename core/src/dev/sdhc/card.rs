@@ -354,10 +354,11 @@ impl Card {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 /// Card States as defined in Part 1
 enum CardState {
+    #[default]
     Idle,
     Ready,
     Ident,
@@ -369,11 +370,7 @@ enum CardState {
     Dis,
     Ina,
 }
-impl Default for CardState {
-    fn default() -> Self {
-        Self::Idle
-    }
-}
+
 impl CardState {
     // Part1 simplified version 2 - Table 4-35
     fn bits_for_card_status(&self) -> u8 {
@@ -479,13 +476,13 @@ impl CsdReg {
 
         for bl_len in [9u32, 10, 11] {
             let block_len = 1usize << bl_len;
-            if len % block_len != 0 {
+            if !len.is_multiple_of(block_len) {
                 continue;
             }
             let total_blocks = len / block_len;
             for mult_val in 0u32..=7 {
                 let mult = 1usize << (mult_val + 2);
-                if total_blocks % mult != 0 {
+                if !total_blocks.is_multiple_of(mult) {
                     continue;
                 }
                 let cs = (total_blocks / mult).saturating_sub(1); // C_SIZE = BLOCKNR/MULT - 1

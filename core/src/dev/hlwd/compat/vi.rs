@@ -644,6 +644,6 @@ impl VideoInterface {
         }
         let mut ret = cur.into_inner();
         ret.shrink_to_fit();
-        return ret.into_boxed_slice();
+        ret.into_boxed_slice()
     }
 }

@@ -812,7 +812,7 @@ impl LsTransBits {
 fn format_register_list(list: u32) -> String {
     fn format_register(index: u32) -> &'static str {
         match index {
-            0..=12 => &["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12"][index as usize],
+            0..=12 => ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12"][index as usize],
             13 => "sp",
             14 => "lr",
             15 => "pc",
@@ -831,9 +831,9 @@ fn format_register_list(list: u32) -> String {
             end = Some(i);
         } else if let (Some(s), Some(e)) = (start, end) {
             if s == e {
-                reglist += &format_register(s);
+                reglist += format_register(s);
             } else if s+1 == e {
-                reglist += &format!("{}, {}", &format_register(s), &format_register(e));
+                reglist += &format!("{}, {}", format_register(s), format_register(e));
             } else {
                 reglist += &format!("{}-{}", format_register(s), format_register(e));
             }
@@ -844,9 +844,9 @@ fn format_register_list(list: u32) -> String {
     }
     if let (Some(s), Some(e)) = (start, end) {
         if s == e {
-            reglist += &format_register(s);
+            reglist += format_register(s);
         } else if s+1 == e {
-            reglist += &format!("{}, {}", &format_register(s), &format_register(e));
+            reglist += &format!("{}, {}", format_register(s), format_register(e));
         } else {
             reglist += &format!("{}-{}", format_register(s), format_register(e));
         }

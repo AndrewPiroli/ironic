@@ -180,6 +180,7 @@ pub struct PpcGpio {
 impl PpcGpio {
     pub fn write_handler(&self, arm: &mut ArmGpio, off: usize, data: u32) -> anyhow::Result<Option<HlwdTask>> {
         let owner = arm.owner;
+        #[allow(clippy::assign_op_pattern)] // It would be better, but Rust can't seem to handle the | properly inside a match
         match off {
             0x00 => {
                 let output = (arm.output & !owner) | (data & owner);

@@ -94,10 +94,7 @@ impl Cpu {
             L1Descriptor::Fine(ref e)   => e.domain(),
             _ => bail!("resolve_page_table: expected Coarse or Fine descriptor"),
         };
-        let desc = match self.l2_fetch(req.vaddr, d, bus) {
-            Ok(val) => val,
-            Err(reason) => return Err(reason),
-        };
+        let desc = self.l2_fetch(req.vaddr, d, bus)?;
         match desc {
             L2Descriptor::SmallPage(entry) => {
                 let ctx = self.get_ctx(domain);

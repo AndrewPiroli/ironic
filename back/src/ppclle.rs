@@ -387,11 +387,11 @@ impl PpcEmu {
 
 impl Drop for PpcEmu {
     fn drop(&mut self) { unsafe {
-        if TLS_INIT == true {
+        if TLS_INIT {
             TLS_INIT = false;
-            let _ = drop(Arc::from_raw(LIBPPCEMU_BUS));
+            drop(Arc::from_raw(LIBPPCEMU_BUS));
             LIBPPCEMU_BUS = core::ptr::null_mut();
-            let _ = drop(Arc::from_raw(LIBPPCEMU_MEMORIES));
+            drop(Arc::from_raw(LIBPPCEMU_MEMORIES));
             LIBPPCEMU_MEMORIES = core::ptr::dangling();
         }
     }}
@@ -423,13 +423,13 @@ impl Backend for PpcEmu {
                 bindings::ppcemu_timing_mode_PPCEMU_TIMING_MODE_SYNTH,
             );
 
-            if let Some(path) = self.ppc_kernel.clone() {
-                if let Some(pc) = self.load_ppc_kernel(&path) {
-                    info!(target: "PPCLLE", "Setting up CPU state for manually-staged PPC kernel");
-                    wii_test_init(self.state, pc);
-                    info!(target: "PPCLLE", "Overriding PC to custom kernel entry point {pc:08x}");
-                    bindings::ppcemu_set_pc(self.state, pc);
-                }
+            if let Some(path) = self.ppc_kernel.clone()
+            && let Some(pc) = self.load_ppc_kernel(&path)
+            {
+                info!(target: "PPCLLE", "Setting up CPU state for manually-staged PPC kernel");
+                wii_test_init(self.state, pc);
+                info!(target: "PPCLLE", "Overriding PC to custom kernel entry point {pc:08x}");
+                bindings::ppcemu_set_pc(self.state, pc);
             }
 
             info!(target: "PPCLLE", "Entering step loop");

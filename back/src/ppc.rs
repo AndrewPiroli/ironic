@@ -608,9 +608,9 @@ impl Backend for PpcBackend {
             };
 
             // If we successfully bind, run the server until it exits
-            if sock.is_some() {
+            if let Some(sock) = sock {
                 info!(target: "PPC", "Socket bound, starting PPC server");
-                match self.server_loop(sock.unwrap()) {
+                match self.server_loop(sock) {
                     Ok(()) => info!(target: "PPC", "PPC server terminated gracefully. Restarting socket"),
                     Err(e) => error!(target: "PPC", "PPC server returned error: {e:?}"),
                 }

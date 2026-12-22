@@ -254,7 +254,7 @@ impl Hollywood {
             vi: compat::vi::VideoInterface::default(),
             pi: compat::pi::ProcessorInterface::default(),
             gx: compat::gx::GX::default(),
-            pi_fifo: compat::pi_fifo::ProcessorInterfaceFIFO::default(),
+            pi_fifo: compat::pi_fifo::ProcessorInterfaceFIFO,
             dsp: compat::dsp::DigitalSignalProcessor::default(),
             di: compat::di::DriveInterface::new(dvd),
             exi: compat::exi::EXInterface::new(),
@@ -469,7 +469,7 @@ impl MmioDevice for Hollywood {
                         bail!("Trying to modify HW_CLOCKS[SPEED] whilst HW_CLOCKS[FX] is unset, which would crash the system");
                     }
 
-                    if (self.resets & 0x0000_0008) == 1 {
+                    if (self.resets & 0x0000_0008) != 0 {
                         bail!("Trying to modify HW_CLOCKS[SPEED] whilst HW_RESETS[RSTB_DSKPLL] is set, which would crash the system");
                     }
 

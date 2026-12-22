@@ -161,14 +161,11 @@ impl Cpu {
             .observe(self.cache_control.epoch.load(Ordering::Acquire))
             && self.p15.c1_ctrl.icache_enabled();
         let context = self.fetch_context();
-        if enabled {
-            if let Some(bytes) = self.p15.icache.read(addr, context) {
-                return Ok(bytes);
-            }
-            // miss
+        if enabled && let Some(bytes) = self.p15.icache.read(addr, context) {
+            return Ok(bytes);
         }
 
-        // refresh everything and fetch the instr the long way
+        // cache miss. refresh everything and fetch the instr the long way
         let translation = self.translate_full(TLBReq::new(addr, Access::Read))?;
         let paddr = translation.paddr;
 
@@ -209,18 +206,17 @@ impl Cpu {
                 }
             }
 
-            if let Some(bytes) = self.memories.line_for_instr(physical & !(LINE_SIZE as u32 - 1)) {
-                if self.memories.same_fetchable_memory(paddr, physical, offset) {
-                    let line = self.p15.icache.line(vaddr);
-                    if !line.valid || line.tag != tag { // fill cache
-                        line.tag = tag;
-                        line.bytes = bytes;
-                        line.valid = true;
-                    }
-                    line.last_ctx = Some(context);
-                    result[offset..offset + count]
-                        .copy_from_slice(&line.bytes[within..within + count]);
+            if let Some(bytes) = self.memories.line_for_instr(physical & !(LINE_SIZE as u32 - 1))
+            && self.memories.same_fetchable_memory(paddr, physical, offset) {
+                let line = self.p15.icache.line(vaddr);
+                if !line.valid || line.tag != tag { // fill cache
+                    line.tag = tag;
+                    line.bytes = bytes;
+                    line.valid = true;
                 }
+                line.last_ctx = Some(context);
+                result[offset..offset + count]
+                    .copy_from_slice(&line.bytes[within..within + count]);
             }
             offset += count;
         }

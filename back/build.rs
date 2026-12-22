@@ -101,16 +101,13 @@ fn main() {
 fn clang_resource_include_dir() -> Option<PathBuf> {
     // ask nicely
     for clang in ["clang", "clang-cl"] {
-        if let Ok(out) = std::process::Command::new(clang)
-            .arg("-print-resource-dir")
-            .output()
+        if let Ok(out) = std::process::Command::new(clang).arg("-print-resource-dir").output()
+        && out.status.success()
         {
-            if out.status.success() {
-                let dir = String::from_utf8_lossy(&out.stdout);
-                let inc = PathBuf::from(dir.trim()).join("include");
-                if inc.is_dir() {
-                    return Some(inc);
-                }
+            let dir = String::from_utf8_lossy(&out.stdout);
+            let inc = PathBuf::from(dir.trim()).join("include");
+            if inc.is_dir() {
+                return Some(inc);
             }
         }
     }

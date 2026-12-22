@@ -114,11 +114,12 @@ impl Bus {
             _ => None,
         };
 
-        if let Some(bit) = bit {
-            if (self.hlwd.busctrl.ahbprot & (1 << bit)) == 0 {
-                return Err(AccessError(format!("AHBPROT denies {access:?} access to {dev:?}")).into());
-            }
+        if let Some(bit) = bit 
+        && (self.hlwd.busctrl.ahbprot & (1 << bit)) == 0
+        {
+            return Err(AccessError(format!("AHBPROT denies {access:?} access to {dev:?}")).into());
         }
+
         Ok(())
     }
 

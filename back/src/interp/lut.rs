@@ -7,7 +7,7 @@ use crate::decode::arm::ArmInst;
 use crate::decode::thumb::ThumbInst;
 
 /// Lookup tables for the interpreter backend, evaluated at compile-time.
-pub const INTERP_LUT: InterpLut = InterpLut::new();
+pub static INTERP_LUT: InterpLut = const { InterpLut::new() };
 
 /// A function pointer to an ARM instruction implementation.
 #[derive(Clone, Copy)]
