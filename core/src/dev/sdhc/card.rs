@@ -1,7 +1,7 @@
 use std::{num::NonZeroU16, path::Path, sync::atomic::{AtomicUsize, Ordering}};
 use log::{debug, error, warn};
 
-use crate::mem::BigEndianMemory;
+use crate::mem::{BigEndianMemory, WriteOption};
 use super::device::{CmdRes, Command, Response, TxDir};
 
 const LOG: &str = super::SdhcSlot::Sd0.log_target();
@@ -68,24 +68,20 @@ impl Drop for Card {
 
 impl Card {
     pub(super) fn new(sd: Option<&Path>) -> anyhow::Result<Self> {
-        let len;
         let card_inserted;
         let backing_mem = if let Some(filename) = sd {
-            let f = std::fs::File::open(filename)?;
-            let metadata = f.metadata()?;
-            len = metadata.len() as usize;
             card_inserted = true;
             // Disk writes must survive a restart. Fall back to write tracking if the image is read-only.
-            BigEndianMemory::new_persistent(filename).or_else(|err| {
+            BigEndianMemory::from_file(filename, WriteOption::WriteBack).or_else(|err| {
                 error!(target: LOG, "Cannot open writable SD image: {err:#}");
-                BigEndianMemory::from_file(len, filename, true)
+                BigEndianMemory::from_file(filename, WriteOption::Overlay)
             })?
         }
         else {
-            len = 0;
             card_inserted = false;
-            BigEndianMemory::new(len)
+            BigEndianMemory::new(0)
         };
+        let len = backing_mem.len();
         let capacity = CardCapacity::from_bytes(len);
         debug!(target: LOG, "SD card image size: {} bytes, capacity type: {:?}", len, capacity);
         Ok(Self {

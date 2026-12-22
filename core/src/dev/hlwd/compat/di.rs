@@ -9,6 +9,7 @@ use crate::bus::prim::*;
 use crate::bus::task::*;
 use crate::dev::hlwd::compat::pi::FlipperIrq;
 use crate::mem::BigEndianMemory;
+use crate::mem::WriteOption;
 
 const DVD_BLOCK_SIZE: u64 = 2048;
 
@@ -98,8 +99,7 @@ pub struct DriveInterface {
 impl DriveInterface {
     pub fn new(dvd: Option<&Path>) -> Self {
         let disc = dvd.and_then(|path| {
-            let len = std::fs::metadata(path).ok()?.len() as usize;
-            match BigEndianMemory::from_file(len, path, false) {
+            match BigEndianMemory::from_file(path, WriteOption::None) {
                 Ok(mem) => Some(mem),
                 Err(e) => {
                     warn!(target: "DI", "Failed to load {}: {e}", path.display());

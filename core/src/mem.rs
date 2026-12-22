@@ -19,7 +19,7 @@ use crate::bus::prim::AccessWidth;
 
 /// The real backing memory, either a Vec, or a memory mapped file
 pub enum BackingMem {
-    Local(Vec<u8>),
+    Local(Box<[u8]>),
     Mapped(MmapMut),
 }
 impl Deref for BackingMem {
@@ -43,10 +43,20 @@ impl DerefMut for BackingMem {
 impl BackingMem {
     pub fn as_slice(&self) -> &[u8] {
         match self {
-            BackingMem::Local(v) => v.as_slice(),
+            BackingMem::Local(v) => v.deref(),
             BackingMem::Mapped(m) => m.deref(),
         }
     }
+}
+
+#[derive(Debug, Copy, Clone)]
+pub enum WriteOption {
+    /// Changes are written back to the host filesystem
+    WriteBack,
+    /// Changes are tracked out of band and re-applied on emulator restart
+    Overlay,
+    /// Changes are discarded once the emulator exits
+    None,
 }
 
 /// An abstract, generic memory device.
@@ -56,23 +66,12 @@ pub struct BigEndianMemory {
     /// Hash of initial data (used for write tracking)
     hash: Option<u32>,
     /// Holds all writes so they can be replayed next time the emulator launches
-    writes: Option<IntervalMap<usize, Vec<u8>>>,
+    overlay_writes: Option<IntervalMap<usize, Vec<u8>>>,
     /// write_index
     pub write_index: u8,
     already_wrote: AtomicBool,
 }
 impl BigEndianMemory {
-    /// Writable storage whose changes are written back to the filesystem
-    // :( FIXME
-    pub fn new_persistent(filename: &Path) -> anyhow::Result<Self> {
-        let file = std::fs::OpenOptions::new().read(true).write(true).open(filename)
-            .with_context(|| format!("Failed to open {} for writing", filename.display()))?;
-        let map = unsafe { MmapOptions::new().map_mut(&file)? };
-        let mut memory = Self::new(0);
-        memory.data = BackingMem::Mapped(map);
-        Ok(memory)
-    }
-
     pub fn flush(&self) -> anyhow::Result<()> {
         if let BackingMem::Mapped(map) = &self.data {
             map.flush()?;
@@ -80,30 +79,44 @@ impl BigEndianMemory {
         Ok(())
     }
 
-    pub fn new(len: usize) -> Self {
-        let data = BackingMem::Local(vec![0u8; len]);
-        BigEndianMemory { data, hash: None, writes: None, write_index: 0, already_wrote: AtomicBool::new(true)}
+    pub fn len(&self) -> usize {
+        match &self.data {
+            BackingMem::Local(items) => items.len(),
+            BackingMem::Mapped(mmap_mut) => mmap_mut.len(),
+        }
     }
 
-    pub fn from_file(len: usize, filename: &Path, track_writes: bool) -> anyhow::Result<Self> {
+    pub fn new(len: usize) -> Self {
+        let data = BackingMem::Local(vec![0u8; len].into_boxed_slice());
+        BigEndianMemory { data, hash: None, overlay_writes: None, write_index: 0, already_wrote: AtomicBool::new(true)}
+    }
+
+    pub fn from_file(filename: &Path, write_option: WriteOption) -> anyhow::Result<Self> {
         use anyhow::Context;
         let mut hash: Option<u32> = None;
-        let mut f = File::open(filename)
+        let f = std::fs::OpenOptions::new().read(true).write(matches!(write_option, WriteOption::WriteBack)).open(filename)
             .with_context(|| format!("Failed to open file at {} for memory initialization", filename.display()))?;
-        let data = if let Ok(map) = unsafe { MmapOptions::new().map_copy(&f) } {
-            if track_writes {
-                hash = Some(crc32fast::hash(&*map));
-            }
-            BackingMem::Mapped(map)
-        }
-        else {
-            error!(target: "Other", "mmaping {} failed, falling back to copy", filename.display());
-            let mut data = vec![0u8; len];
-            let _ = f.read(&mut data)?; // ignore partial read
-            if track_writes {
-                hash = Some(crc32fast::hash(&data));
-            }
-            BackingMem::Local(data)
+        let track_writes;
+        let data = match write_option {
+            WriteOption::WriteBack => unsafe {
+                track_writes = false;
+                BackingMem::Mapped(MmapOptions::new().map_mut(&f)?)
+            },
+            WriteOption::Overlay | WriteOption::None => unsafe {
+                track_writes = matches!(write_option, WriteOption::Overlay);
+                match MmapOptions::new().map_copy(&f) {
+                    Ok(m) => BackingMem::Mapped(m),
+                    Err(e) => {
+                        error!(target: "Other", "mmaping {} failed {e}, falling back to copy. ", filename.display());
+                        drop(f);
+                        let data = std::fs::read(filename)?;
+                        if track_writes {
+                            hash = Some(crc32fast::hash(&data));
+                        }
+                        BackingMem::Local(data.into_boxed_slice())
+                    },
+                }
+            },
         };
         let writes: Option<IntervalMap<usize, Vec<u8>>> = if track_writes {
             debug!(target: "MEMSAVE", "BEMemory: Writes Enabled, hash: {}", hash.unwrap());
@@ -112,7 +125,7 @@ impl BigEndianMemory {
         else {
             None
         };
-        let mut res = BigEndianMemory { data, hash, writes, write_index: 0, already_wrote: AtomicBool::new(true)};
+        let mut res = BigEndianMemory { data, hash, overlay_writes: writes, write_index: 0, already_wrote: AtomicBool::new(true)};
         if track_writes {
             if let Ok((write_index, mpfs)) = BigEndianMemory::get_patchfiles(hash.unwrap()) {
                 res.write_index = write_index.checked_add(1).unwrap();
@@ -179,17 +192,17 @@ impl BigEndianMemory {
         if self.hash.unwrap() != patchfile.hash {
             bail!("Mismatched patch file!");
         }
-        let temp = std::mem::take(&mut self.writes); // Or else the subsequent calls to write_buf will double-count these writes.
+        let temp = std::mem::take(&mut self.overlay_writes); // Or else the subsequent calls to write_buf will double-count these writes.
         for range in patchfile.ranges {
             debug!(target: "MEMSAVE", "Patching memory at offset {}: #{} bytes", range.offset, &range.data.len());
             self.write_buf(range.offset, &range.data)?;
         }
-        self.writes = temp;
+        self.overlay_writes = temp;
         Ok(())
     }
 
     pub fn dump_writes(&self) -> anyhow::Result<()> {
-        if self.writes.is_none() {
+        if self.overlay_writes.is_none() {
             bail!("dump_writes but writes not enabled!");
         }
         let hash = self.hash.unwrap();
@@ -198,7 +211,7 @@ impl BigEndianMemory {
             return Ok(());
         }
         self.already_wrote.store(true, Relaxed);
-        let patches: Vec<MemoryPatch> = self.writes.as_ref().unwrap().iter(..).map(|x|{
+        let patches: Vec<MemoryPatch> = self.overlay_writes.as_ref().unwrap().iter(..).map(|x|{
             MemoryPatch { offset: x.0.start, data: x.1.clone() }
         }).collect();
         let mut mpf = MemoryPatchFile {
@@ -232,7 +245,7 @@ impl BigEndianMemory {
         if off + src_slice.len() > self.data.len() {
             bail!("Out-of-bounds write at {off:x}");
         }
-        if self.writes.is_some() {
+        if self.overlay_writes.is_some() {
             self.handle_write_tracking(off, src_slice)
         }
         self.data[off..off + src_slice.len()].copy_from_slice(src_slice);
@@ -253,7 +266,7 @@ impl BigEndianMemory {
         if off + src.len() > self.data.len() {
             bail!("OOB bulk write on BigEndianMemory, offset {off:x}");
         }
-        if self.writes.is_some() {
+        if self.overlay_writes.is_some() {
             self.handle_write_tracking(off, src);
         }
         self.data[off..off + src.len()].copy_from_slice(src);
@@ -263,7 +276,7 @@ impl BigEndianMemory {
         if off + len > self.data.len() {
             bail!("OOB memset on BigEndianMemory, offset {off:x}");
         }
-        if self.writes.is_some() {
+        if self.overlay_writes.is_some() {
             self.handle_write_tracking(off, &(vec![val; len]));
         }
         for d in &mut self.data[off..off+len] {
@@ -275,7 +288,7 @@ impl BigEndianMemory {
     fn handle_write_tracking(&mut self, off: usize, data: &[u8]) {
         use std::cmp::*;
         self.already_wrote.store(false, Relaxed);
-        let writes = self.writes.as_mut().unwrap();
+        let writes = self.overlay_writes.as_mut().unwrap();
         // Check if we have a write in this range already
         if writes.has_overlap(off..off+data.len()) {
             // ok find the overlapping range
@@ -462,7 +475,7 @@ pub(crate) mod wrappers {
     pub struct Boot0(pub BigEndianMemory);
     impl Boot0 {
         pub(crate) fn new(path: &Path) -> Self {
-            match BigEndianMemory::from_file(0x0000_2000, path, false) {
+            match BigEndianMemory::from_file(path, WriteOption::None) {
                 Ok(x) => Self(x),
                 Err(_) => {
                     log::warn!(target:"Other", "boot0.bin not detected, falling back to embedded boot0");

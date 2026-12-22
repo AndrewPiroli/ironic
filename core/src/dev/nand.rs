@@ -126,7 +126,7 @@ pub struct NandRegisters {
 /// Representing the state of the NAND interface.
 pub struct NandInterface {
     /// Actual backing data for the NAND flash.
-    pub data: Box<BigEndianMemory>,
+    pub data: BigEndianMemory,
     /// Set of registers associated with this interface.
     pub reg: NandRegisters,
 }
@@ -145,8 +145,12 @@ impl NandInterface {
             current_page: 0,
             current_poff: 0,
         };
+        let data = BigEndianMemory::from_file(filename, WriteOption::None)?;
+        if data.len() < NAND_SIZE {
+            log::error!(target: "Other", "nand.bin incorrect size: < {NAND_SIZE}");
+        }        
         Ok(NandInterface {
-            data: Box::new(BigEndianMemory::from_file(NAND_SIZE, filename, true)?),
+            data,
             reg,
         })
     }

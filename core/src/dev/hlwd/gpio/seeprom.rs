@@ -57,16 +57,20 @@ pub struct SeepromState {
 }
 impl SeepromState {
     pub fn new(seeprom: &Path) -> anyhow::Result<Self> {
-        Ok(SeepromState {
+        let s = Self {
             in_buf: 0,
             num_bits: 0,
             out_buf: None,
             opcd: SeepromOp::Init,
-            data: BigEndianMemory::from_file(0x100, seeprom, false)?,
+            data: BigEndianMemory::from_file(seeprom, WriteOption::None)?,
             wren: false,
             addr: None,
             write_buffer: None,
-        })
+        };
+        if s.data.len() < 0x100 {
+            warn!(target: "Other", "SEEPROM length is too small")
+        }
+        Ok(s)
     }
 }
 
