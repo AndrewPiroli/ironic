@@ -51,19 +51,47 @@ decl_io_handle!(EXI_HANDLE, Exi,    0x0000_03ff);
 decl_io_handle!(AI_HANDLE, Ai,      0x0000_001f);
 decl_io_handle!(PI_FIFO_HANDLE, PiFifo, 0x0000_7fff);
 
+pub(crate) fn mem1_oob(off: usize, len: usize) -> bool {
+    off.saturating_add(len) > crate::dev::MEM1_SIZE as usize
+}
 
-impl Bus {
-    /// Decode a physical address into some handle for a particlar device.
-    pub fn decode_phys_addr(&self, addr: u32) -> Option<DeviceHandle> {
-        let hi_bits = (addr & 0xffff_0000) >> 16;
-        match hi_bits {
+fn decode_ram_addr(addr: u32) -> Option<DeviceHandle> {
+    let hi_bits = (addr & 0xffff_0000) >> 16;
+    match hi_bits {
+        0x0000..=0x01ff => Some(MEM1_HANDLE),
+        0x1000..=0x13ff => Some(MEM2_HANDLE),
+        _ => None,
+    }
+}
+
+impl SystemMemories {
+    /// Decode a physical address backed by one of the system memories.
+    pub fn decode_mem_addr(&self, addr: u32) -> Option<DeviceHandle> {
+        if let Some(handle) = decode_ram_addr(addr) {
+            return Some(handle);
+        }
+
+        match (addr & 0xffff_0000) >> 16 {
             0x0d40 |
             0x0d41 |
             0xfff0 |
             0xfff1 |
             0xfffe |
             0xffff => self.resolve_sram(addr),
+            _ => None,
+        }
+    }
+}
 
+impl Bus {
+    /// Decode a physical address into some handle for a particlar device.
+    pub fn decode_phys_addr(&self, addr: u32) -> Option<DeviceHandle> {
+        if let Some(handle) = self.memories.decode_mem_addr(addr) {
+            return Some(handle);
+        }
+
+        let hi_bits = (addr & 0xffff_0000) >> 16;
+        match hi_bits {
             0x0d01 | 0x0d81 => Some(NAND_HANDLE),
             0x0d02 | 0x0d82 => Some(AES_HANDLE),
             0x0d03 | 0x0d83 => Some(SHA_HANDLE),
@@ -77,20 +105,14 @@ impl Bus {
 
             0x0c00 | 0x0d00 |
             0x0d80 | 0x0d8b => self.resolve_hlwd(addr),
-
-            // MEM1 is 24MiB, but some software (e.g. the GC IPL for MIOS) relies on OOB accesses
-            // working.  Such software is objectively broken, but on real hardware it does
-            // technically work, so for compatibility, permit it here.  Data written never actually
-            // goes anywhere, and reads return garbage.
-            0x0000..=0x01ff => Some(MEM1_HANDLE),
-            0x1000..=0x13ff => Some(MEM2_HANDLE),
-
             _ => None,
         }
     }
+}
 
+impl SystemMemories {
     /// This is not console verified.
-    pub fn resolve_dma_sram(&self, addr: u32) -> Option<(MemDevice, usize, usize)> {
+    pub(crate) fn resolve_dma_sram(&self, addr: u32) -> Option<(MemDevice, usize, usize)> {
         match addr {
             0x0d40_0000..=0x0d40_ffff => {
                 let off = (addr - 0x0d40_0000) as usize;
@@ -136,10 +158,13 @@ impl Bus {
             _ => None,
         }
     }
+}
 
+impl SystemMemories {
     /// Resolve a physical address associated with SRAM or the mask ROM.
     fn resolve_sram(&self, addr: u32) -> Option<DeviceHandle> {
-        match (!self.rom_disabled, self.mirror_enabled) {
+        let (rom_disabled, mirror_enabled) = self.mapping();
+        match (!rom_disabled, mirror_enabled) {
             (true,  false) => resolve_rom_nomir(addr),
             (true,  true)  => resolve_rom_mir(addr),
             (false, true)  => resolve_norom_mir(addr),

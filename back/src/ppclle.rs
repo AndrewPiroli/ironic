@@ -3,8 +3,8 @@
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
 #![allow(dead_code)]
-use ironic_core::bus::Bus;
-use ironic_core::bus::prim::Requester;
+use ironic_core::bus::{Bus, SystemMemories};
+use ironic_core::bus::prim::{Device, Requester};
 use ironic_core::dev::hlwd::irq::*;
 use std::sync::Arc;
 use parking_lot::RwLock;
@@ -20,6 +20,8 @@ pub(crate) mod bindings {
 
 #[thread_local]
 static mut LIBPPCEMU_BUS: *mut RwLock<Bus> = core::ptr::dangling_mut();
+#[thread_local]
+static mut LIBPPCEMU_MEMORIES: *const SystemMemories = core::ptr::dangling();
 #[thread_local]
 static mut TLS_INIT: bool = false;
 
@@ -56,6 +58,83 @@ fn try_read_bounded(bus: &RwLock<Bus>) -> parking_lot::RwLockReadGuard<'_, Bus> 
     bus.read()
 }
 
+/// Handle backed memory directly through its own lock, without waiting on the
+/// entire bus lock. MMIO and unsupported widths use the normal Bus path.
+unsafe fn try_ram_fast_path(addr: u32, len: core::ffi::c_uint, data: *mut core::ffi::c_void, is_write: bool) -> bool {
+    let memories = unsafe { &*LIBPPCEMU_MEMORIES };
+    let Some(handle) = memories.decode_mem_addr(addr) else { return false; };
+    let Device::Mem(dev) = handle.dev else { return false; };
+    let off = (addr & handle.mask) as usize;
+
+    unsafe { match len {
+        1 => {
+            if is_write {
+                let val = *(data as *const u8);
+                if let Err(e) = memories.write(dev, off, val) {
+                    error!(target: "PPCLLE", "write8 to {addr:08x} failed: {e}");
+                }
+            } else {
+                let val = match memories.read::<u8>(dev, off) {
+                    Ok(v) => v,
+                    Err(e) => { error!(target: "PPCLLE", "read8 from {addr:08x} failed: {e}"); 0 }
+                };
+                *(data as *mut u8) = val;
+            }
+        }
+        2 => {
+            if is_write {
+                let mut raw = [0u8; 2];
+                (data as *const u8).copy_to_nonoverlapping(raw.as_mut_ptr(), 2);
+                if let Err(e) = memories.write(dev, off, u16::from_be_bytes(raw)) {
+                    error!(target: "PPCLLE", "write16 to {addr:08x} failed: {e}");
+                }
+            } else {
+                let val = match memories.read::<u16>(dev, off) {
+                    Ok(v) => v,
+                    Err(e) => { error!(target: "PPCLLE", "read16 from {addr:08x} failed: {e}"); 0 }
+                };
+                (data as *mut u8).copy_from_nonoverlapping(val.to_be_bytes().as_ptr(), 2);
+            }
+        }
+        4 => {
+            if is_write {
+                let mut raw = [0u8; 4];
+                (data as *const u8).copy_to_nonoverlapping(raw.as_mut_ptr(), 4);
+                if let Err(e) = memories.write(dev, off, u32::from_be_bytes(raw)) {
+                    error!(target: "PPCLLE", "write32 to {addr:08x} failed: {e}");
+                }
+            } else {
+                let val = match memories.read::<u32>(dev, off) {
+                    Ok(v) => v,
+                    Err(e) => { error!(target: "PPCLLE", "read32 from {addr:08x} failed: {e}"); 0 }
+                };
+                (data as *mut u8).copy_from_nonoverlapping(val.to_be_bytes().as_ptr(), 4);
+            }
+        }
+        32 => {
+            // Cacheline fill/writeback: raw bytes, no numeric byte-swap needed.
+            let slice = core::slice::from_raw_parts_mut(data as *mut u8, 32);
+            let result = if is_write {
+                memories.dma_write(addr, slice)
+            } else {
+                memories.dma_read(addr, slice)
+            };
+
+            let Some(result) = result else { return false; };
+            if let Err(e) = result {
+                if is_write {
+                    error!(target: "PPCLLE", "cacheline writeback to {addr:08x} failed: {e}");
+                } else {
+                    error!(target: "PPCLLE", "cacheline fill from {addr:08x} failed: {e}");
+                }
+            }
+        }
+        // Unsupported width: fall back so the slow path logs it consistently.
+        _ => return false,
+    }}
+    true
+}
+
 unsafe extern "C" fn bus_hook(
     _emu: *mut bindings::ppcemu_state,
     addr: u32,
@@ -82,6 +161,10 @@ unsafe extern "C" fn bus_hook(
 
         if !addr_in_valid_range(addr) {
             error!(target: "PPCLLE", "Unknown bus address: {addr:08x} (len={len}, write={is_write})");
+            return;
+        }
+
+        if try_ram_fast_path(addr, len, data, is_write) {
             return;
         }
 
@@ -218,6 +301,8 @@ impl PpcEmu {
         use bindings::*;
         let temp = bus.clone();
         LIBPPCEMU_BUS = Arc::into_raw(temp) as *mut RwLock<Bus>;
+        let memories = bus.read().memories.clone();
+        LIBPPCEMU_MEMORIES = Arc::into_raw(memories);
         TLS_INIT = true;
         let state = ppcemu_init(ppcemu_cpu_model_PPCEMU_CPU_MODEL_BROADWAY, Some(bus_hook), 243000, 3);
 
@@ -306,6 +391,8 @@ impl Drop for PpcEmu {
             TLS_INIT = false;
             let _ = drop(Arc::from_raw(LIBPPCEMU_BUS));
             LIBPPCEMU_BUS = core::ptr::null_mut();
+            let _ = drop(Arc::from_raw(LIBPPCEMU_MEMORIES));
+            LIBPPCEMU_MEMORIES = core::ptr::dangling();
         }
     }}
 }

@@ -374,8 +374,7 @@ impl Backend for InterpBackend {
             let mut bus = self.bus.write();
             // We are relying on the mirror being available
             // Or else we would be writing to mask ROM.
-            bus.rom_disabled = true;
-            bus.mirror_enabled = true;
+            bus.memories.set_mapping(true, true);
             // A basic ELF loader
             for header in headers.iter() {
                 if header.progtype == elf::types::PT_LOAD && header.filesz > 0 {
@@ -391,12 +390,28 @@ impl Backend for InterpBackend {
             }
         }
         // let mut timer = Instant::now();
+        //
+        // Bus-wide housekeeping (timer/IRQ sync, pending tasks, reset ack) only actually needs to
+        // *mutate* anything on a small fraction of steps, since Starlet spends most of its time
+        // busy-waiting for Broadway to give it something to do.  So we only take the Bus write-lock
+        // when `step_needs_write()` says there's something to do.  Otherwise a plain read lock is
+        // enough to pick up irq_input and the shutdown flag.  This changes nothing about *when* a
+        // task or an IRQ resolves relative to CPU steps, it's still every single step, just via the
+        // cheapest lock that step actually needs.
+        //
+        // `Bus::cycle` (used only to schedule/resolve tasks) is a lock-free counter since task
+        // timing must still advance every step w/o delay, even on steps that don't need the write
+        // lock.
+        let bus_cycle_counter = self.bus.read().cycle.clone();
         loop {
-            // Take ownership of the bus to deal with any pending tasks
-            let (shutdown_requested, reset_requested) = {
+            self.bus_cycle += 1;
+            bus_cycle_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+            let needs_write = self.bus.read().step_needs_write(self.cpu_cycle);
+
+            let (shutdown_requested, reset_requested) = if needs_write {
                 let mut bus = self.bus.write();
                 bus.step(self.cpu_cycle)?;
-                self.bus_cycle += 1;
                 self.cpu.irq_input = bus.hlwd.irq.arm_irq_output;
 
                 let shutdown_requested = bus.hlwd.shutdown_requested;
@@ -407,6 +422,10 @@ impl Backend for InterpBackend {
                     bus.hlwd.ppc_on = false;
                 }
                 (shutdown_requested, reset_requested)
+            } else {
+                let bus = self.bus.read();
+                self.cpu.irq_input = bus.hlwd.irq.arm_irq_output;
+                (bus.hlwd.shutdown_requested, false)
             };
 
             if shutdown_requested {

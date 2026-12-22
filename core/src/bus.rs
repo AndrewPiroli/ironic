@@ -5,9 +5,11 @@ pub mod mmio;
 pub mod task;
 use std::env::current_dir;
 use std::path::Path;
-use std::sync::atomic::AtomicU32;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use log::error;
+use parking_lot::RwLock;
 
 use crate::bus::task::*;
 
@@ -40,17 +42,73 @@ pub static DEBUGINFO: DebugInfo = DebugInfo {
     last_lr: AtomicU32::new(0),
 };
 
+const SRON_ROM_DISABLED: u8 = 1 << 0;
+const SRON_MIRROR_ENABLED: u8 = 1 << 1;
+
+/// Memory attached to the system bus, with independent locks for each bank.
+pub struct SystemMemories {
+    pub mrom: Boot0,
+    pub sram0: RwLock<BigEndianMemory>,
+    pub sram1: RwLock<BigEndianMemory>,
+    pub mem1: RwLock<BigEndianMemory>,
+    pub mem2: RwLock<BigEndianMemory>,
+
+    /// SRAM/ROM mapping state: ROM disabled and mirror enabled, respectively.
+    pub sron: AtomicU8,
+}
+
+impl SystemMemories {
+    pub fn new(boot0: &Path) -> Self {
+        Self {
+            mrom: Boot0::new(boot0),
+            sram0: RwLock::new(BigEndianMemory::new(0x0001_0000)),
+            sram1: RwLock::new(BigEndianMemory::new(0x0001_0000)),
+            mem1: RwLock::new(BigEndianMemory::new(0x0180_0000)),
+            mem2: RwLock::new(BigEndianMemory::new(0x0400_0000)),
+            sron: AtomicU8::new(0),
+        }
+    }
+
+    pub(crate) fn mapping(&self) -> (bool, bool) {
+        let sron = self.sron.load(Ordering::Acquire);
+        (sron & SRON_ROM_DISABLED != 0, sron & SRON_MIRROR_ENABLED != 0)
+    }
+
+    fn set_sron_bit(&self, mask: u8, enabled: bool) {
+        if enabled {
+            self.sron.fetch_or(mask, Ordering::AcqRel);
+        } else {
+            self.sron.fetch_and(!mask, Ordering::AcqRel);
+        }
+    }
+
+    pub fn set_rom_disabled(&self, disabled: bool) {
+        self.set_sron_bit(SRON_ROM_DISABLED, disabled);
+    }
+
+    pub fn set_mirror_enabled(&self, enabled: bool) {
+        self.set_sron_bit(SRON_MIRROR_ENABLED, enabled);
+    }
+
+    pub fn set_mapping(&self, rom_disabled: bool, mirror_enabled: bool) {
+        let mut sron = 0;
+        if rom_disabled {
+            sron |= SRON_ROM_DISABLED;
+        }
+        if mirror_enabled {
+            sron |= SRON_MIRROR_ENABLED;
+        }
+        self.sron.store(sron, Ordering::Release);
+    }
+}
+
 /// Implementation of an emulated bus.
 ///
-/// In this model, the bus itself owns all memories and system devices.
+/// In this model, the bus itself owns all system devices and shares memory (RAM/ROM)
 pub struct Bus {
+    // Memory
     pub cache_control: std::sync::Arc<crate::cpu::icache::CacheControl>,
-    // System memories
-    pub mrom: Boot0,
-    pub sram0: BigEndianMemory,
-    pub sram1: BigEndianMemory,
-    pub mem1: BigEndianMemory,
-    pub mem2: BigEndianMemory,
+    pub memories: Arc<SystemMemories>,
 
     // System devices
     pub hlwd: Hollywood,
@@ -63,24 +121,15 @@ pub struct Bus {
     pub sd0: SDInterface,
     pub sd1: SDInterface,
 
-    /// True when the ROM mapping is disabled.
-    pub rom_disabled: bool,
-    /// True when the SRAM mirror is enabled.
-    pub mirror_enabled: bool,
-
     /// Queue for pending work on I/O devices.
     pub tasks: Vec<Task>,
-    pub cycle: usize,
+    pub cycle: Arc<AtomicUsize>,
 }
 impl Bus {
     pub fn new(boot0: &Path, nand: &Path, otp: &Path, seeprom: &Path, sd: Option<&Path>, dvd: Option<&Path>) -> anyhow::Result<Self> {
         Ok(Bus {
             cache_control: Default::default(),
-            mrom: Boot0::new(boot0),
-            sram0: BigEndianMemory::new(0x0001_0000),
-            sram1: BigEndianMemory::new(0x0001_0000),
-            mem1: BigEndianMemory::new(0x0180_0000),
-            mem2: BigEndianMemory::new(0x0400_0000),
+            memories: Arc::new(SystemMemories::new(boot0)),
 
             hlwd: Hollywood::new(otp, seeprom, dvd)?,
             nand: NandInterface::new(nand)?,
@@ -92,10 +141,8 @@ impl Bus {
             sd0: SDInterface::new_sd0(sd)?,
             sd1: SDInterface::new_sd1(),
 
-            rom_disabled: false,
-            mirror_enabled: false,
             tasks: Vec::new(),
-            cycle: 0,
+            cycle: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -117,22 +164,22 @@ impl Bus {
         let mut sram0_dir = dir.clone();
         sram0_dir.push("sram0");
         sram0_dir.set_extension(suffix);
-        self.sram0.dump(&sram0_dir)?;
+        self.memories.sram0.read().dump(&sram0_dir)?;
 
         let mut sram1_dir = dir.clone();
         sram1_dir.push("sram1");
         sram1_dir.set_extension(suffix);
-        self.sram1.dump(&sram1_dir)?;
+        self.memories.sram1.read().dump(&sram1_dir)?;
 
         let mut mem1_dir = dir.clone();
         mem1_dir.push("mem1");
         mem1_dir.set_extension(suffix);
-        self.mem1.dump(&mem1_dir)?;
+        self.memories.mem1.read().dump(&mem1_dir)?;
 
         let mut mem2_dir = dir.clone();
         mem2_dir.push("mem2");
         mem2_dir.set_extension(suffix);
-        self.mem2.dump(&mem2_dir)?;
+        self.memories.mem2.read().dump(&mem2_dir)?;
         Ok(dir)
     }
 }
