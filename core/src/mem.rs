@@ -110,15 +110,13 @@ impl BigEndianMemory {
                         error!(target: "Other", "mmaping {} failed {e}, falling back to copy. ", filename.display());
                         drop(f);
                         let data = std::fs::read(filename)?;
-                        if track_writes {
-                            hash = Some(crc32fast::hash(&data));
-                        }
                         BackingMem::Local(data.into_boxed_slice())
                     },
                 }
             },
         };
         let writes: Option<IntervalMap<usize, Vec<u8>>> = if track_writes {
+            hash = Some(crc32fast::hash(&data));
             debug!(target: "MEMSAVE", "BEMemory: Writes Enabled, hash: {}", hash.unwrap());
             Some(IntervalMap::new())
         }
