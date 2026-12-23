@@ -936,12 +936,18 @@ impl Bus {
                     let chunk = &mut buf[..count];
                     match dir {
                         TxDir::Read => {
-                            self.sdhc(slot).device.read_data(chunk).unwrap();
+                            if let Err(e) = self.sdhc(slot).device.read_data(chunk) {
+                                // Out-of-range accesses shouldn't crash the whole emulator
+                                warn!(target: log, "SDHC DMA read failed: {e:#}; returning zeroes");
+                                chunk.fill(0);
+                            }
                             self.dma_write(Requester::Soc, current_addr, chunk).unwrap();
                         },
                         TxDir::Write => {
                             self.dma_read(Requester::Soc, current_addr, chunk).unwrap();
-                            self.sdhc(slot).device.write_data(chunk).unwrap();
+                            if let Err(e) = self.sdhc(slot).device.write_data(chunk) {
+                                warn!(target: log, "SDHC DMA write failed: {e:#}; data dropped");
+                            }
                         },
                     }
                     done += count;
