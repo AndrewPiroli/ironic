@@ -4,6 +4,13 @@ members = [
 	"back",
 	"tui",
 	"vendor/rust-elf",
+	"overlaymgr"
+]
+default-members = [
+	"core",
+	"back",
+	"tui",
+	"vendor/rust-elf",
 ]
 resolver = "3"
 

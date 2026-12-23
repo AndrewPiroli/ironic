@@ -6,6 +6,7 @@ use std::io;
 use std::io::Read;
 use std::io::Write;
 use std::mem;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::atomic::Ordering::Relaxed;
 use std::ops::{Deref, DerefMut};
@@ -64,7 +65,7 @@ pub struct BigEndianMemory {
     /// Vector of bytes with the contents of this memory device.
     pub data: BackingMem,
     /// Hash of initial data (used for write tracking)
-    hash: Option<u32>,
+    pub hash: Option<u32>,
     /// Holds all writes so they can be replayed next time the emulator launches
     overlay_writes: Option<IntervalMap<usize, Vec<u8>>>,
     /// write_index
@@ -123,7 +124,7 @@ impl BigEndianMemory {
         };
         let mut res = BigEndianMemory { data, hash, overlay_writes: writes, write_index: AtomicU8::new(0), already_wrote: AtomicBool::new(true)};
         if track_writes 
-        && let Ok((write_index, mpfs)) = BigEndianMemory::get_patchfiles(hash.unwrap())
+        && let Ok((write_index, mpfs)) = BigEndianMemory::get_patchfiles(hash.unwrap(), None)
         {
             res.write_index = AtomicU8::new(write_index.checked_add(1).unwrap());
             for mpf in mpfs {
@@ -136,17 +137,19 @@ impl BigEndianMemory {
 
     /// Get the patches to apply persistent writes
     /// Returns the highest numbered patch file, so this time around we can write to n+1
-    fn get_patchfiles(hash: u32) -> anyhow::Result<(u8, Vec<MemoryPatchFile>)> {
-        let dir = match std::fs::read_dir(format!("./saved-writes/{hash}/")) {
+    pub fn get_patchfiles(hash: u32, override_base_path: Option<PathBuf>) -> anyhow::Result<(u8, Vec<MemoryPatchFile>)> {
+        let base_path = override_base_path.unwrap_or("./saved-writes".into());
+        let base_path = base_path.to_string_lossy();
+        let dir = match std::fs::read_dir(format!("{base_path}/{hash}/")) {
             Ok(dir) => dir,
             Err(err) => {
                 match err.raw_os_error() {
                     // Handle no directory by creating it.
                     Some(2) => {
-                        std::fs::create_dir_all(format!("./saved-writes/{hash}/"))?;
+                        std::fs::create_dir_all(format!("{base_path}/{hash}/"))?;
                         return Ok((0, Vec::with_capacity(0)));
                     },
-                    Some(_) | None => { return Err(err).context(format!("Failed to open directory ./saved-writes/{hash}/ for get_patchfiles")) }
+                    Some(_) | None => { return Err(err).context(format!("Failed to open directory {base_path}/{hash}/ for get_patchfiles")) }
                 }
             },
         };
@@ -415,10 +418,13 @@ pub struct MemoryPatch {
 #[derive(PartialEq, Debug, Clone)]
 pub struct MemoryPatchFile {
     hash: u32,
-    ranges: Vec<MemoryPatch>,
+    pub ranges: Vec<MemoryPatch>,
 }
 
 impl MemoryPatchFile {
+    pub fn new_raw(hash: u32, ranges: Vec<MemoryPatch>) -> Self {
+        Self { hash, ranges }
+    }
     pub fn from_file(path: std::path::PathBuf) -> Self {
         use lz4_flex::frame::*;
         let mut decoder = FrameDecoder::new(std::fs::File::open(path).unwrap());
@@ -443,6 +449,9 @@ impl MemoryPatchFile {
         Ok(())
     }
     pub fn merge_adjacent_ranges(&mut self) {
+        if self.ranges.len() < 2 {
+            return;
+        }
         fn adjacent(a: &MemoryPatch, b: &MemoryPatch) -> bool {
             a.offset + a.data.len() == b.offset
         }
