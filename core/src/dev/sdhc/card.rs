@@ -453,8 +453,10 @@ impl CsdReg {
 
     /// Build CSD Version 2.0 for SDHC cards (>2GB).
     /// C_SIZE is in units of 512KB: memory capacity = (C_SIZE+1) * 512K byte
+    /// (parameter is the image size in 512-byte sectors).
     fn new_v2(num_blocks: usize) -> Self {
-        let num_blocks = ((num_blocks & 0x3fffff) + 1) as u128; // mask to 22 bit, spec builds in an additional +1 as well.
+        // C_SIZE counts 512KiB units (1024 sectors), minus one
+        let num_blocks = ((num_blocks / 1024).saturating_sub(1) & 0x3fffff) as u128;
         let x =
             (1 << 126) | //structure ver 2
             (0xe << 112) | // TAAC fixed defintion
