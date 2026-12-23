@@ -60,9 +60,11 @@ pub(super) struct Card {
 
 impl Drop for Card {
     fn drop(&mut self) {
-        if let Err(err) = self.backing_mem.lock().flush() {
+        let mem = self.backing_mem.lock();
+        if let Err(err) = mem.flush() {
             error!(target: LOG, "Cannot flush SD image: {err}");
         }
+        let _ = mem.dump_writes();
     }
 }
 

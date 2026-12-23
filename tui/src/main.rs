@@ -145,7 +145,7 @@ fn main() -> anyhow::Result<()> {
                     }
                     println!("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
                     match bus.nand.data.dump_writes() {
-                        Ok(_) => println!("NAND WRITES DUMPED TO {}", bus.nand.data.write_index),
+                        Ok(_) => println!("NAND WRITES DUMPED TO {}", bus.nand.data.write_index.load(Relaxed)),
                         Err(e) => println!("FAILED TO DUMP NAND WRITE DATA: {e}"),
                     }
                 } else {

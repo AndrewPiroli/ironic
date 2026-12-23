@@ -6,7 +6,7 @@ use std::io;
 use std::io::Read;
 use std::io::Write;
 use std::mem;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::atomic::Ordering::Relaxed;
 use std::ops::{Deref, DerefMut};
 use memmap::{MmapMut, MmapOptions};
@@ -68,7 +68,7 @@ pub struct BigEndianMemory {
     /// Holds all writes so they can be replayed next time the emulator launches
     overlay_writes: Option<IntervalMap<usize, Vec<u8>>>,
     /// write_index
-    pub write_index: u8,
+    pub write_index: AtomicU8,
     already_wrote: AtomicBool,
 }
 impl BigEndianMemory {
@@ -88,7 +88,7 @@ impl BigEndianMemory {
 
     pub fn new(len: usize) -> Self {
         let data = BackingMem::Local(vec![0u8; len].into_boxed_slice());
-        BigEndianMemory { data, hash: None, overlay_writes: None, write_index: 0, already_wrote: AtomicBool::new(true)}
+        BigEndianMemory { data, hash: None, overlay_writes: None, write_index: AtomicU8::new(0), already_wrote: AtomicBool::new(true)}
     }
 
     pub fn from_file(filename: &Path, write_option: WriteOption) -> anyhow::Result<Self> {
@@ -121,11 +121,11 @@ impl BigEndianMemory {
         else {
             None
         };
-        let mut res = BigEndianMemory { data, hash, overlay_writes: writes, write_index: 0, already_wrote: AtomicBool::new(true)};
+        let mut res = BigEndianMemory { data, hash, overlay_writes: writes, write_index: AtomicU8::new(0), already_wrote: AtomicBool::new(true)};
         if track_writes 
         && let Ok((write_index, mpfs)) = BigEndianMemory::get_patchfiles(hash.unwrap())
         {
-            res.write_index = write_index.checked_add(1).unwrap();
+            res.write_index = AtomicU8::new(write_index.checked_add(1).unwrap());
             for mpf in mpfs {
                 res.patch(mpf)?;
             }
@@ -216,7 +216,9 @@ impl BigEndianMemory {
             ranges: patches,
         };
         mpf.merge_adjacent_ranges();
-        mpf.to_file(format!("./saved-writes/{hash}/{}", self.write_index).into())?;
+        let write_index = self.write_index.load(Relaxed);
+        mpf.to_file(format!("./saved-writes/{hash}/{}", write_index).into())?;
+        self.write_index.fetch_add(1, Relaxed);
         Ok(())
     }
 }
