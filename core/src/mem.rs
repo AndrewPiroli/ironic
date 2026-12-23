@@ -6,6 +6,7 @@ use std::io;
 use std::io::Read;
 use std::io::Write;
 use std::mem;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::atomic::Ordering::Relaxed;
 use std::ops::{Deref, DerefMut};
@@ -123,7 +124,7 @@ impl BigEndianMemory {
         };
         let mut res = BigEndianMemory { data, hash, overlay_writes: writes, write_index: AtomicU8::new(0), already_wrote: AtomicBool::new(true)};
         if track_writes 
-        && let Ok((write_index, mpfs)) = BigEndianMemory::get_patchfiles(hash.unwrap())
+        && let Ok((write_index, mpfs)) = BigEndianMemory::get_patchfiles(hash.unwrap(), None)
         {
             res.write_index = AtomicU8::new(write_index.checked_add(1).unwrap());
             for mpf in mpfs {
@@ -136,8 +137,8 @@ impl BigEndianMemory {
 
     /// Get the patches to apply persistent writes
     /// Returns the highest numbered patch file, so this time around we can write to n+1
-    fn get_patchfiles(hash: u32) -> anyhow::Result<(u8, Vec<MemoryPatchFile>)> {
-        let dir = match std::fs::read_dir(format!("./saved-writes/{hash}/")) {
+    pub fn get_patchfiles(hash: u32, override_base_path: Option<PathBuf>) -> anyhow::Result<(u8, Vec<MemoryPatchFile>)> {
+        let dir = match std::fs::read_dir(format!("{}/{hash}/", override_base_path.unwrap_or("./saved-writes".into()).to_string_lossy())) {
             Ok(dir) => dir,
             Err(err) => {
                 match err.raw_os_error() {

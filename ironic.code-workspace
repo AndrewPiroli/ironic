@@ -23,6 +23,10 @@
 		{
 			"path": "./cronic",
 			"name": "cronic"
+		},
+		{
+			"path": "./overlaymgr",
+			"name": "overlaymgr"
 		}
 	],
 	"settings": {
@@ -37,7 +41,9 @@
 			"**/target": true,
 		},
 		"debug.allowBreakpointsEverywhere": true,
-		"rust-analyzer.showUnlinkedFileNotification": false
+		"rust-analyzer.showUnlinkedFileNotification": false,
+		"rust-analyzer.checkOnSave": true,
+		"rust-analyzer.check.command": "clippy"
 	},
 	"extensions": {
 		"recommendations": [
