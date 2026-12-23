@@ -340,7 +340,7 @@ impl Hollywood {
         self.pi = compat::pi::ProcessorInterface::default();
         self.pi.pi_irq_callback = pi_irq_callback;
         self.gx = compat::gx::GX::default();
-        self.pi_fifo = compat::pi_fifo::ProcessorInterfaceFIFO::default();
+        self.pi_fifo = compat::pi_fifo::ProcessorInterfaceFIFO;
         self.dsp = compat::dsp::DigitalSignalProcessor::new();
         self.exi = compat::exi::EXInterface::new();
         self.di.reset();
