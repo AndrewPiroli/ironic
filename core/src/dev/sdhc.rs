@@ -265,6 +265,19 @@ impl SDInterface {
         new
     }
 
+    /// Reset the host controller and the attached device to their power-on state.
+    pub fn reset(&mut self) {
+        self.register_file = [0; 256];
+        self.pending_interrupt_flags = 0;
+        self.insert_raised = false;
+        self.tx = TransferState::Idle;
+        self.block_bytes_left.store(0, std::sync::atomic::Ordering::Relaxed);
+        if let SdDevice::Card(card) = &mut self.device {
+            card.reset();
+        }
+        self.init_hwinit_regs();
+    }
+
     fn init_hwinit_regs(&mut self) {
         // Capabilities Register
         const VOLTAGE_SUPPORT_3_3V: u32 = 1 << 24;

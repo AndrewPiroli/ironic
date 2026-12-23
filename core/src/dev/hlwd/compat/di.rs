@@ -118,6 +118,13 @@ impl DriveInterface {
         Self { disc, genuine, ..Default::default() }
     }
 
+    /// Reset the drive interface. The inserted disc (if any) stays inserted.
+    pub fn reset(&mut self) {
+        let disc = self.disc.take();
+        let genuine = self.genuine;
+        *self = Self { disc, genuine, ..Default::default() };
+    }
+
     /// Genuine GameCube/Wii discs carry a magic word identifying their format at a
     /// fixed offset; anything else is treated as a plain DVD-R.
     fn looks_genuine(disc: &BigEndianMemory) -> bool {

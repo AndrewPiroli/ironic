@@ -75,6 +75,13 @@ impl SeepromState {
 }
 
 impl SeepromState {
+    /// Full device reset (as opposed to `reset`, which only aborts the current
+    /// instruction). The stored data is retained.
+    pub fn reset_device(&mut self) {
+        self.reset();
+        self.wren = false;
+    }
+
     pub fn reset(&mut self) {
         self.in_buf = 0;
         self.out_buf = None;

@@ -32,6 +32,12 @@ impl OtpInterface {
 }
 
 impl OtpInterface {
+    /// Reset the command interface.
+    pub fn reset(&mut self) {
+        self.cmd = 0;
+        self.out = 0;
+    }
+
     /// Read a word from OTP memory.
     pub fn read(&self, word_idx: usize) -> u32 {
         let off = word_idx * 4;
