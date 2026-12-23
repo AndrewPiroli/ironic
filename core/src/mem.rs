@@ -283,43 +283,39 @@ impl BigEndianMemory {
     }
 
     fn handle_write_tracking(&mut self, off: usize, data: &[u8]) {
-        use std::cmp::*;
         self.already_wrote.store(false, Relaxed);
         let writes = self.overlay_writes.as_mut().unwrap();
-        // Check if we have a write in this range already
-        if writes.has_overlap(off..off+data.len()) {
-            // ok find the overlapping range
-            let (found_range, _) = writes.iter(off..off+data.len()).next().unwrap();
-            // calculate new combined range
-            let new_range = min(found_range.start, off)..max(found_range.end, off+data.len());
-            // if the new writes are entirely inside an existing range, just modify the data in place.
-            if found_range == new_range {
-                let existing_data = writes.get_mut(found_range.start..found_range.end).unwrap();
-                let inner_offset = off - found_range.start;
-                existing_data[inner_offset..(inner_offset+data.len())].copy_from_slice(data);
-                return;
-            }
-            // Not the case... so the range has to grow, but it's immutable in the tree
-            // So we have to pop it, modify the range+data, then re-insert
-            let found_data = writes.remove(found_range.clone()).unwrap();
-            let mut temp: Vec<u8> = vec![0; new_range.len()];
-            if found_range.start == new_range.start {
-                // grow right
-                temp[0..found_data.len()].copy_from_slice(&found_data);
-                let offset_start = off - found_range.start;
-                temp[offset_start..(offset_start+data.len())].copy_from_slice(data);
-            }
-            else {
-                // grow left
-                temp[(new_range.start - found_range.start)..found_range.len()].copy_from_slice(&found_data);
-                temp[0..data.len()].copy_from_slice(data);
-            }
-            writes.insert(new_range, temp);
+        let write_range = off..off+data.len();
+        let overlapping: Vec<_> = writes.intervals(write_range.clone()).collect();
+        if overlapping.is_empty() {
+            writes.insert(write_range, data.to_vec());
+            return;
         }
-        else {
-            // trivial case, just a new range
-            writes.insert(off..off+data.len(), data.to_vec());
+
+        let mut new_range = write_range.clone();
+        for range in &overlapping {
+            new_range.start = new_range.start.min(range.start);
+            new_range.end = new_range.end.max(range.end);
         }
+
+        // If the new write is entirely inside an existing range, just modify the data in place.
+        if overlapping.len() == 1 && new_range == overlapping[0] {
+            let existing_data = writes.get_mut(overlapping[0].clone()).unwrap();
+            let inner_offset = off - new_range.start;
+            existing_data[inner_offset..(inner_offset+data.len())].copy_from_slice(data);
+            return;
+        }
+
+        let mut merged_data = vec![0; new_range.len()];
+        for range in overlapping {
+            let existing_data = writes.remove(range.clone()).unwrap();
+            let inner_offset = range.start - new_range.start;
+            merged_data[inner_offset..(inner_offset+existing_data.len())].copy_from_slice(&existing_data);
+        }
+
+        let inner_offset = off - new_range.start;
+        merged_data[inner_offset..(inner_offset+data.len())].copy_from_slice(data);
+        writes.insert(new_range, merged_data);
     }
 }
 
