@@ -6,6 +6,7 @@ use super::device::{CmdRes, Command, Response, TxDir};
 
 const LOG: &str = super::SdhcSlot::Sd0.log_target();
 
+const TWO_GB: usize = 2 * 1024 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CardCapacity {
     /// Standard Capacity SD Memory Card (up to and including 2 GB).
@@ -21,7 +22,6 @@ pub(super) enum CardCapacity {
 }
 impl CardCapacity {
     fn from_bytes(len: usize) -> Self {
-        const TWO_GB: usize = 2 * 1024 * 1024 * 1024;
         if len > TWO_GB {
             CardCapacity::HighCapacity
         } else {
@@ -94,7 +94,7 @@ impl Card {
             ocr: OcrReg::new(capacity),
             cid: Default::default(),
             rca: Default::default(),
-            csd: CsdReg::new(len, capacity),
+            csd: CsdReg::new(len),
             capacity,
             selected: Default::default(),
             rw_index: Default::default(),
@@ -444,17 +444,19 @@ impl Default for CidReg {
 struct CsdReg(u128);
 
 impl CsdReg {
-    fn new(len: usize, capacity: CardCapacity) -> Self {
-        match capacity {
-            CardCapacity::HighCapacity => Self::new_v2(len / 512),
-            CardCapacity::StandardCapacity => Self::new_v1(len),
+    fn new(len: usize) -> Self {
+        if len > TWO_GB {
+            Self::new_v2(len)
+        }
+        else {
+            Self::new_v1(len)
         }
     }
 
     /// Build CSD Version 2.0 for SDHC cards (>2GB).
-    /// C_SIZE is in units of 512KB: memory capacity = (C_SIZE+1) * 512K byte
-    fn new_v2(num_blocks: usize) -> Self {
-        let num_blocks = ((num_blocks & 0x3fffff) + 1) as u128; // mask to 22 bit, spec builds in an additional +1 as well.
+    fn new_v2(len: usize) -> Self {
+        // C_SIZE counts 512KiB units (1024 sectors), minus one
+        let num_blocks = ((len / 512 / 1024).saturating_sub(1) & 0x3fffff) as u128;
         let x =
             (1 << 126) | //structure ver 2
             (0xe << 112) | // TAAC fixed defintion
@@ -472,13 +474,13 @@ impl CsdReg {
     }
 
     /// Build CSD Version 1.0 for SDSC cards (<=2GB).
-    /// Uses the C_SIZE / C_SIZE_MULT / READ_BL_LEN encoding per SD Physical Layer spec Table 5-4.
-    ///
-    /// memory capacity = BLOCKNR * BLOCK_LEN
-    /// BLOCKNR = (C_SIZE+1) * MULT
-    /// MULT = 2^(C_SIZE_MULT+2)
-    /// BLOCK_LEN = 2^READ_BL_LEN
     fn new_v1(len: usize) -> Self {
+        // Uses the C_SIZE / C_SIZE_MULT / READ_BL_LEN encoding per SD Physical Layer spec Table 5-4.
+        //
+        // memory capacity = BLOCKNR * BLOCK_LEN
+        // BLOCKNR = (C_SIZE+1) * MULT
+        // MULT = 2^(C_SIZE_MULT+2)
+        // BLOCK_LEN = 2^READ_BL_LEN
         // ?? worth supporting oddly sized cards ??
         //
         // C_SIZE is 12 bits (0..4095), C_SIZE_MULT is 3 bits (0..7), READ_BL_LEN is 9,10, or 11.
