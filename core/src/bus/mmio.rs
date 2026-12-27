@@ -261,6 +261,7 @@ impl Bus {
                     BusTask::Aes(x) => self.handle_task_aes(x)?,
                     BusTask::Sha(x) => self.handle_task_sha(x)?,
                     BusTask::AramDma { to_main, aram, main, len } => self.handle_task_aram_dma(to_main, aram, main, len)?,
+                    BusTask::DspInit => self.handle_task_dsp_init(),
                     BusTask::Mi{kind, data} => self.handle_task_mi(access, kind, data)?,
                     BusTask::SetRomDisabled(x) => self.memories.set_rom_disabled(x),
                     BusTask::SetMirrorEnabled(x) => self.memories.set_mirror_enabled(x),
