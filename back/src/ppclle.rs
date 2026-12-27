@@ -145,6 +145,10 @@ unsafe extern "C" fn bus_hook(
     unsafe {
         let bus: &RwLock<Bus> = &*LIBPPCEMU_BUS;
 
+        if let Some(cause) = (*LIBPPCEMU_MEMORIES).pi_error_cause(addr, len, is_write) {
+            try_write_bounded(bus).hlwd.pi.raise_error(cause, addr);
+        }
+
         if (EXI_VECTOR_LO..=EXI_VECTOR_HI).contains(&addr) && len == 4 {
             if is_write {
                 return;
