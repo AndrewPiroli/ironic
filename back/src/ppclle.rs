@@ -145,6 +145,10 @@ unsafe extern "C" fn bus_hook(
     unsafe {
         let bus: &RwLock<Bus> = &*LIBPPCEMU_BUS;
 
+        if let Some(cause) = (*LIBPPCEMU_MEMORIES).pi_error_cause(addr, len, is_write) {
+            try_write_bounded(bus).hlwd.pi.raise_error(cause, addr);
+        }
+
         if (EXI_VECTOR_LO..=EXI_VECTOR_HI).contains(&addr) && len == 4 {
             if is_write {
                 return;
@@ -440,6 +444,12 @@ impl Backend for PpcEmu {
 
             const CORE_CYCLES_PER_INSTR: u64 = 3;
             const TICKS_PER_TB: u64 = 4 * 3; // 4 * c2b_mult
+            let mut current_bus_khz: u64 = 243_000;
+            let mut tb_remainder: u64 = 0;
+            let mut pending_vi_dots: u64 = 0;
+            let mut vi_dot_increment: u64 = 4 * 525 * 1024 * 30_000;
+            let mut vi_dot_denom: u64 = current_bus_khz * 1000 * 1_001;
+            let mut vi_dot_accum: u64 = 0;
             loop {
                 bindings::ppcemu_step(self.state);
 
@@ -449,8 +459,23 @@ impl Backend for PpcEmu {
                 }
                 steps_since_reset_poll = 0;
 
+                // Advance VI's dot clock in lockstep with the emulated timebase so display
+                // interrupts (and the beam position) actually move.
+                let total_cycles = tb_remainder + (RESET_POLL_INTERVAL as u64) * CORE_CYCLES_PER_INSTR;
+                let ticks = total_cycles / TICKS_PER_TB;
+                tb_remainder = total_cycles % TICKS_PER_TB;
+                if ticks > 0 {
+                    let total_vi = vi_dot_accum + ticks * vi_dot_increment;
+                    pending_vi_dots += total_vi / vi_dot_denom;
+                    vi_dot_accum = total_vi % vi_dot_denom;
+                }
+
                 {
                     let mut bus = try_write_bounded(&self.bus);
+                    if pending_vi_dots > 0 {
+                        bus.hlwd.vi.step(pending_vi_dots);
+                        pending_vi_dots = 0;
+                    }
                     let vi_irq = bus.hlwd.vi.irq_pending();
                     bus.hlwd.pi.set_level(ironic_core::dev::hlwd::compat::pi::FlipperIrq::Vi, vi_irq);
                     bus.hlwd.gx.pe.tick(RESET_POLL_INTERVAL);
@@ -464,7 +489,14 @@ impl Backend for PpcEmu {
                 {
                     let bus = try_read_bounded(&self.bus);
                     let now_on = bus.hlwd.ppc_on;
+                    current_bus_khz = if (bus.hlwd.clocks & 0x0000_0002) == 0 { 243_000 } else { 162_000 };
+                    let dcr_mode = (bus.hlwd.vi.dcr & 0x0300) >> 8;
                     drop(bus);
+
+                    let frame_dots: u64 = (if dcr_mode == 1 { 625 } else { 525 }) * 1024;
+                    let (rate_num, rate_den): (u64, u64) = if dcr_mode == 1 { (25, 1) } else { (30_000, 1_001) };
+                    vi_dot_increment = 4 * frame_dots * rate_num;
+                    vi_dot_denom = current_bus_khz * 1000 * rate_den;
 
                     if ppc_was_on && !now_on {
                         debug!(target: "PPCLLE", "PPC reset asserted, waiting for release");
@@ -475,6 +507,9 @@ impl Backend for PpcEmu {
                             self.state,
                             bindings::ppcemu_timing_mode_PPCEMU_TIMING_MODE_SYNTH,
                         );
+                        tb_remainder = 0;
+                        vi_dot_accum = 0;
+                        pending_vi_dots = 0;
                     }
                     ppc_was_on = now_on;
                 }

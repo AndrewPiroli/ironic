@@ -418,7 +418,10 @@ impl PpcBackend {
     /// Read from physical memory.
     pub fn handle_read8(&mut self, client: &mut UnixStream, req: SocketReq) -> anyhow::Result<()> {
         debug!(target: "PPC", "read8 at {:08x}", req.addr);
-        self.obuf[0] = self.bus.read().read8(Requester::Ppc, req.addr)?;
+        let mut bus = self.bus.write();
+        bus.check_ppc_access(req.addr, 1, false);
+        self.obuf[0] = bus.read8(Requester::Ppc, req.addr)?;
+        drop(bus);
         client.write_all(&self.obuf[0..1])?;
         Ok(())
     }
@@ -426,7 +429,10 @@ impl PpcBackend {
     /// Read from physical memory.
     pub fn handle_read16(&mut self, client: &mut UnixStream, req: SocketReq) -> anyhow::Result<()> {
         debug!(target: "PPC", "read16 at {:08x}", req.addr);
-        let tmpval = self.bus.read().read16(Requester::Ppc, req.addr)?;
+        let mut bus = self.bus.write();
+        bus.check_ppc_access(req.addr, 2, false);
+        let tmpval = bus.read16(Requester::Ppc, req.addr)?;
+        drop(bus);
         self.obuf[0] = ((tmpval & 0xff00) >> 8) as u8;
         self.obuf[1] = (tmpval & 0x00ff) as u8;
         client.write_all(&self.obuf[0..2])?;
@@ -435,7 +441,10 @@ impl PpcBackend {
 
     /// Read from physical memory.
     pub fn handle_read32(&mut self, client: &mut UnixStream, req: SocketReq) -> anyhow::Result<()> {
-        let tmpval = self.bus.read().read32(Requester::Ppc, req.addr)?;
+        let mut bus = self.bus.write();
+        bus.check_ppc_access(req.addr, 4, false);
+        let tmpval = bus.read32(Requester::Ppc, req.addr)?;
+        drop(bus);
         debug!(target: "PPC", "read32 at {:08x}, val={:08x}", req.addr, tmpval);
         self.obuf[0] = ((tmpval & 0xff000000) >> 24) as u8;
         self.obuf[1] = ((tmpval & 0x00ff0000) >> 16) as u8;
@@ -457,7 +466,10 @@ impl PpcBackend {
     /// Write to physical memory.
     pub fn handle_write8(&mut self, client: &mut UnixStream, req: SocketReq) -> anyhow::Result<()> {
         debug!(target: "PPC", "write8 at {:08x} with {:02x}", req.addr, self.ibuf[0xc]);
-        self.bus.write().write8(Requester::Ppc, req.addr, self.ibuf[0xc])?;
+        let mut bus = self.bus.write();
+        bus.check_ppc_access(req.addr, 1, true);
+        bus.write8(Requester::Ppc, req.addr, self.ibuf[0xc])?;
+        drop(bus);
         client.write_all("OK".as_bytes())?;
         Ok(())
     }
@@ -466,7 +478,10 @@ impl PpcBackend {
     pub fn handle_write16(&mut self, client: &mut UnixStream, req: SocketReq) -> anyhow::Result<()> {
         let val = u16::from_le_bytes(self.ibuf[0xc..0xe].try_into().unwrap());
         debug!(target: "PPC", "write16 at {:08x} with {:04x}", req.addr, val);
-        self.bus.write().write16(Requester::Ppc, req.addr, val)?;
+        let mut bus = self.bus.write();
+        bus.check_ppc_access(req.addr, 2, true);
+        bus.write16(Requester::Ppc, req.addr, val)?;
+        drop(bus);
         client.write_all("OK".as_bytes())?;
         Ok(())
     }
@@ -475,7 +490,10 @@ impl PpcBackend {
     pub fn handle_write32(&mut self, client: &mut UnixStream, req: SocketReq) -> anyhow::Result<()> {
         let val = u32::from_le_bytes(self.ibuf[0xc..0x10].try_into().unwrap());
         debug!(target: "PPC", "write32 at {:08x} with {:08x}", req.addr, val);
-        self.bus.write().write32(Requester::Ppc, req.addr, val)?;
+        let mut bus = self.bus.write();
+        bus.check_ppc_access(req.addr, 4, true);
+        bus.write32(Requester::Ppc, req.addr, val)?;
+        drop(bus);
         client.write_all("OK".as_bytes())?;
         Ok(())
     }
