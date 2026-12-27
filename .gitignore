@@ -26,3 +26,6 @@ get*.sh
 /pyronic/*.json
 .cargo/
 
+
+# prebuilt free DSP ROMs
+!/dsp-free-rom/*.bin

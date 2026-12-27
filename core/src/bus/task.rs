@@ -30,6 +30,9 @@ pub enum BusTask {
     /// A DSP ARAM DMA; only moves data when ARAM emulation is enabled.
     AramDma { to_main: bool, aram: u32, main: u32, len: u32 },
 
+    /// The DSP's init bit was cleared, load and start the stub in memory
+    DspInit,
+
     /// A completed 32-byte burst from the PI FIFO.
     PiFifo([u8; 32]),
 

@@ -4,6 +4,7 @@ use addr2line::Context;
 use gimli::BigEndian;
 use gimli::EndianSlice;
 use ironic_core::bus::*;
+use ironic_core::dev::hlwd::compat::dsp;
 use ironic_core::dev::hlwd::compat::exi::UsbGeckoDevice;
 use ironic_core::dev::hlwd::compat::ai::AudioInterface;
 use ironic_backend::interp::*;
@@ -43,6 +44,14 @@ struct Args {
     /// Path to a DVD image
     #[clap(long)]
     dvd: Option<PathBuf>,
+    /// Path to a dump of the DSP's IROM (defaults to dsp_rom.bin if it exists, else a free
+    /// replacement is used)
+    #[clap(long)]
+    dsp_irom: Option<PathBuf>,
+    /// Path to a dump of the DSP's DROM/coefficient ROM (defaults to dsp_coef.bin if it exists,
+    /// else a free replacement is used)
+    #[clap(long)]
+    dsp_drom: Option<PathBuf>,
     /// Path to a custom kernel ELF
     #[clap(short, long)]
     custom_kernel: Option<PathBuf>,
@@ -69,6 +78,23 @@ struct Args {
     /// Define log levels for the program
     #[clap(long, default_value="info")]
     logging: String,
+}
+
+fn load_dsp_roms(bus: &mut Bus, irom: Option<PathBuf>, drom: Option<PathBuf>) -> anyhow::Result<()> {
+    let load = |path: Option<PathBuf>, default: &str, size: usize| -> anyhow::Result<Option<Vec<u8>>> {
+        let Some(path) = path.or_else(|| Some(PathBuf::from(default)).filter(|p| p.exists())) else {
+            info!("No {default} found, using the free replacement");
+            return Ok(None);
+        };
+        let data = std::fs::read(&path)?;
+        anyhow::ensure!(data.len() == size, "{} should be {size} bytes, but is {}", path.display(), data.len());
+        info!("Loaded DSP ROM from {}", path.display());
+        Ok(Some(data))
+    };
+    let irom = load(irom, "dsp_rom.bin", dsp::IROM_SIZE)?;
+    let drom = load(drom, "dsp_coef.bin", dsp::DROM_SIZE)?;
+    bus.hlwd.dsp.load_roms(irom.as_deref(), drom.as_deref());
+    Ok(())
 }
 
 fn parse_ddr_vid(s: &str) -> Result<(u8, u8), String> {
@@ -118,6 +144,10 @@ fn main() -> anyhow::Result<()> {
     };
 
     bus.hlwd.ddr.set_vendor_ids(args.ddr_vid.0, args.ddr_vid.1);
+    if let Err(reason) = load_dsp_roms(&mut bus, args.dsp_irom.clone(), args.dsp_drom.clone()) {
+        println!("Failed to load DSP ROMs: {reason}");
+        process::exit(-1);
+    }
 
     // TODO: rework this into a Backend.
     if let Some(port) = args.usbgecko {
