@@ -14,7 +14,7 @@ fxhash = "=0.2.1"
 log = { version = "~0.4.29", default-features = false, features = ["std"] }
 gimli = "~0.34.0"
 crc32fast = { version = "~1.5.0", default-features = false, features = ["std", "nightly"] }
-lz4_flex = { version = "~0.14.0", default-features = false, features = ["std", "safe-encode", "safe-decode", "frame"] }
+lz4_flex = { version = "1.0.1", default-features = false, features = ["std", "frame"] }
 iset = { version = "~0.3.1", default-features = false }
 parking_lot = { version = "~0.13.0", default-features = false, features = ["nightly"] }
 memmap = { package = "memmap2", version = "~0.9.10" }
