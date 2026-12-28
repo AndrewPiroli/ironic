@@ -51,6 +51,9 @@ pub enum BusTask {
     /// VI DIx register was written to, recompute PI line
     ViIrqSync,
 
+    /// PE interrupt status register was written to, recompute PI line
+    PeIrqSync,
+
     /// PI_RESET[SYSRSTB] was written low, raise Hollywood IRQ 15
     /// TODO: this seems to trigger in other situations as well, yet this is undoubtedly its
     /// purpose, since MIOS uses it as such, and IOS ignores it

@@ -216,6 +216,10 @@ impl Bus {
             _ => { bail!("Unsupported write {msg:?} for {dev:?} at {off:x}"); },
         };
         match Self::handle_mmio_write_result(task) {
+            // Only the ARM side's loop drains the task queue, and Broadway's clock doesn't wait for
+            // it: GX commands and PE acks sitting there can outlast a guest's timeout.
+            Ok(Some(BusTask::PiFifo(burst))) => self.handle_task_pi_fifo(burst),
+            Ok(Some(BusTask::PeIrqSync)) => { self.handle_task_pe_irq_sync(); Ok(()) },
             // If the device returned some task, schedule it
             Ok(task) => {
                 if let Some(t) = task {
@@ -271,6 +275,7 @@ impl Bus {
                     BusTask::DiIrqSync => self.handle_task_di_irq_sync(),
                     BusTask::SiIrqSync => self.handle_task_si_irq_sync(),
                     BusTask::ViIrqSync => self.handle_task_vi_irq_sync(),
+                    BusTask::PeIrqSync => self.handle_task_pe_irq_sync(),
                     BusTask::ExiDma { channel } => self.handle_task_exi_dma(channel)?,
                 }
             } else {

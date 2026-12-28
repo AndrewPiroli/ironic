@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::{Mutex, MutexGuard};
@@ -45,12 +46,18 @@ pub struct EfbPlanes {
     color: Vec<u32>,
     /// 24-bit depth, stored zero-extended
     depth: Vec<u32>,
+    /// Modified by something other than the renderer since it last looked
+    dirty: bool,
+    /// CPU writes since then by window offset, to redo on top of anything read back
+    pokes: HashMap<usize, u32>,
 }
 impl Default for EfbPlanes {
     fn default() -> Self {
         Self {
             color: vec![0; EFB_WIDTH * EFB_HEIGHT],
             depth: vec![0; EFB_WIDTH * EFB_HEIGHT],
+            dirty: true,
+            pokes: HashMap::new(),
         }
     }
 }
@@ -106,6 +113,37 @@ impl EfbPlanes {
 
     pub fn set_pixel(&mut self, x: usize, y: usize, argb: u32) {
         self.color[y * EFB_WIDTH + x] = argb;
+        self.dirty = true;
+    }
+
+    pub fn color(&self) -> &[u32] {
+        &self.color
+    }
+
+    pub fn depth(&self) -> &[u32] {
+        &self.depth
+    }
+
+    /// Both planes, for the renderer to read back into.  Doesn't mark them dirty.
+    pub fn planes_mut(&mut self) -> (&mut [u32], &mut [u32]) {
+        (&mut self.color, &mut self.depth)
+    }
+
+    /// Whether the planes changed since the last `take_dirty`
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        self.pokes.clear();
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// Restore CPU writes which a readback just overwrote
+    pub fn reapply_pokes(&mut self) {
+        for (off, val) in std::mem::take(&mut self.pokes) {
+            self.poke(off, val);
+        }
     }
 
     /// Clear a rectangle (clamped to the EFB) to the given color and depth
@@ -116,6 +154,8 @@ impl EfbPlanes {
                 self.depth[row * EFB_WIDTH + col] = z & 0x00ff_ffff;
             }
         }
+        self.pokes.clear();
+        self.dirty = true;
     }
 
     fn peek(&self, off: usize) -> u32 {
@@ -126,6 +166,8 @@ impl EfbPlanes {
         }
     }
     fn poke(&mut self, off: usize, val: u32) {
+        self.dirty = true;
+        self.pokes.insert(off, val);
         match Self::decode(off) {
             Some((Plane::Color, i)) => self.color[i] = val,
             Some((Plane::Depth, i)) => self.depth[i] = val & 0x00ff_ffff,

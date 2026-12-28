@@ -167,7 +167,7 @@ fn main() -> anyhow::Result<()> {
         bus.write().cache_control.disable_permanently();
     }
     let _ai_thread = AudioInterface::spawn_sample_thread(bus.clone()).unwrap();
-    let _gx_thread = GX::spawn_worker(bus.clone()).unwrap();
+    let _gx_thread = GX::spawn_worker(bus.clone(), enable_ppc_hle || enable_ppc_lle).unwrap();
 
     // Setup panic hook
     // We try to avoid panics inside the emulator, but it can happen so try to dump guest memory.

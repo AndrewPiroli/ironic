@@ -481,6 +481,12 @@ impl Backend for PpcEmu {
             const TICKS_PER_TB: u64 = 4 * 3; // 4 * c2b_mult
             let mut current_bus_khz: u64 = 243_000;
             let mut tb_remainder: u64 = 0;
+            // The GX worker runs in host time, while our timebase only counts instructions (and
+            // races ahead when idle).  Don't let it fall too far behind, or guests time out waiting
+            // on work that hardware would have finished long ago.  This is about 2ms of guest time.
+            const GX_MAX_BUSY_POLLS: u32 = 128;
+            let gx_signal = self.bus.read().hlwd.gx.signal.clone();
+            let mut gx_busy_polls: u32 = 0;
             let mut pending_vi_dots: u64 = 0;
             let mut vi_dot_increment: u64 = 4 * 525 * 1024 * 30_000;
             let mut vi_dot_denom: u64 = current_bus_khz * 1000 * 1_001;
@@ -493,6 +499,12 @@ impl Backend for PpcEmu {
                     continue;
                 }
                 steps_since_reset_poll = 0;
+
+                gx_busy_polls = if gx_signal.busy() { gx_busy_polls + 1 } else { 0 };
+                if gx_busy_polls >= GX_MAX_BUSY_POLLS {
+                    gx_signal.wait_idle();
+                    gx_busy_polls = 0;
+                }
 
                 // Advance VI's dot clock in lockstep with the emulated timebase so display
                 // interrupts (and the beam position) actually move.

@@ -502,6 +502,7 @@ impl MmioDevice for Hollywood {
             0x180 => {
                 info!(target: "HLWD", "compat={val:08x}");
                 self.di.compat_hi_address = (val & 0x0000_1000) == 0x0000_1000;
+                self.gx.cp.set_expanded_addressing(val & 0x0000_2000 != 0);
                 self.compat = val;
             },
             0x184 => {
