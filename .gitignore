@@ -1,6 +1,7 @@
 Cargo.lock
 /doc
 pyronic/__pycache__/
+pyronic/venv/
 *.pyc
 *.bin
 *.bin.*

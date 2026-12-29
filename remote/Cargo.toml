@@ -1,0 +1,8 @@
+[package]
+name = "ironic-remote"
+version = "0.1.0"
+authors = ["Andrew Piroli <drewpiroli@gmail.com>"]
+edition = "2024"
+
+[dependencies]
+rmpv = "~1.3.1"

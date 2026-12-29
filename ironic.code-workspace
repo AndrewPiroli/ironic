@@ -17,6 +17,10 @@
 			"name": "tui"
 		},
 		{
+			"path": "./remote",
+			"name": "remote"
+		},
+		{
 			"path": "./pyronic",
 			"name": "pyronic"
 		},

@@ -3,6 +3,7 @@ members = [
 	"core",
 	"back",
 	"tui",
+	"remote",
 	"vendor/rust-elf",
 	"overlaymgr"
 ]
