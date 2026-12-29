@@ -9,7 +9,7 @@ use ironic_core::dev::hlwd::compat::exi::UsbGeckoDevice;
 use ironic_core::dev::hlwd::compat::ai::AudioInterface;
 use ironic_backend::interp::*;
 use ironic_backend::back::*;
-use ironic_backend::ppc::*;
+use ironic_backend::remote::RemoteBackend;
 use ironic_backend::ppclle::PpcEmu;
 use log::info;
 use log::{debug, error};
@@ -55,9 +55,9 @@ struct Args {
     /// Path to a custom kernel ELF
     #[clap(short, long)]
     custom_kernel: Option<PathBuf>,
-    /// Enable the PPC HLE server (default = False)
-    #[clap(short, long)]
-    ppc_hle: bool,
+    /// Serve the pyronic interface over TCP on 127.0.0.1 (default port = 55022)
+    #[clap(short = 'r', long, value_name = "PORT", num_args = 0..=1, default_missing_value = "55022")]
+    remote: Option<u16>,
     /// Enable the PPC LLE system (default = False)
     #[clap(long)]
     ppc_lle: bool,
@@ -106,7 +106,7 @@ fn parse_ddr_vid(s: &str) -> Result<(u8, u8), String> {
 fn main() -> anyhow::Result<()> {
     let mut args = Args::parse();
     let custom_kernel = args.custom_kernel.clone();
-    let enable_ppc_hle = args.ppc_hle;
+    let enable_remote = args.remote.is_some();
     let enable_ppc_lle = args.ppc_lle;
     let ppc_kernel = args.ppc_kernel.clone();
 
@@ -236,26 +236,27 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(0);
     }).unwrap();
 
+    // Bind before starting emulation so pyronic is available during boot.
+    let _remote = if let Some(port) = args.remote {
+        let backend = Arc::new(RemoteBackend::bind(bus.clone(), port)?);
+        let handshake = backend.clone();
+        Builder::new().name("RemoteThread".to_owned()).spawn(move || {
+            handshake.run_handshake();
+        }).unwrap();
+        Some(backend)
+    } else {
+        None
+    };
+
     // Fork off the backend thread
     let emu_bus = bus.clone();
-    let ppc_early_on = custom_kernel.is_some() && enable_ppc_hle;
+    let ppc_early_on = custom_kernel.is_some() && enable_remote;
     let emu_thread = Builder::new().name("EmuThread".to_owned()).spawn(move || {
         let mut back = InterpBackend::new(emu_bus, custom_kernel, ppc_early_on);
         if let Err(reason) = back.run() {
             println!("InterpBackend returned an Err: {reason}");
         };
     }).unwrap();
-
-    // Fork off the PPC HLE thread
-    if enable_ppc_hle {
-        let ppc_bus = bus.clone();
-        let _ = Some(Builder::new().name("IpcThread".to_owned()).spawn(move || {
-            let mut back = PpcBackend::new(ppc_bus);
-            if let Err(reason) = back.run(){
-                println!("PPC Backend returned an Err: {reason}");
-            };
-        }).unwrap());
-    }
 
     // Fork off the PPC LLE (libppcemu, in-process) thread
     if enable_ppc_lle {

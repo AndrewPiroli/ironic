@@ -74,9 +74,19 @@ You can run the emulator with the interpreter backend like this:
 $ cargo run --release
 ```
 
-Like `skyeye-starlet`, the `ironic-tui` target includes a server for PPC HLE.
-Tools for interacting with the server and representing processes on the 
-PowerPC-side of the machine can be found in [`pyronic/`](pyronic/).
+The `ironic-tui` target includes a TCP server for PPC HLE. Enable it with
+`-r` to listen on `127.0.0.1:55022`, or use `--remote <PORT>` to select a
+port. The server starts with the emulator; IOS IPC becomes available after
+Broadway and the initial ARM acknowledgement are ready.
+
+Tools for interacting with the server and representing processes on the
+PowerPC-side of the machine can be found in [`pyronic/`](pyronic/). Install
+its dependencies and run scripts with its virtual environment:
+
+```
+$ pyronic/venv/bin/python -m pip install -r pyronic/requirements.txt
+$ pyronic/venv/bin/python pyronic/es_gettitles.py
+```
 
 ### Optional boot0
 The emulator comes with an embedded boot0 that is good enough for booting the system. It is not and will never be faithful to the real boot0 shipped on Wii consoles. If you would like to use a real boot0, dump it from your Wii using [Xyzzy-mod](https://github.com/DarkMatterCore/xyzzy-mod/releases/latest) and place the file boot0.bin in your working directory (or pass the --boot0 command line argument).

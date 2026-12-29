@@ -35,7 +35,7 @@ class PPCMemory(object):
 
 
 class IPCClient(object):
-    """ Client used to interact with the PPC HLE server """
+    """ Client used to interact with the emulator's remote server """
     IPC_OPEN    = 1
     IPC_CLOSE   = 2
     IPC_READ    = 3
@@ -44,8 +44,8 @@ class IPCClient(object):
     IPC_IOCTL   = 6
     IPC_IOCTLV  = 7
 
-    def __init__(self, filename="/tmp/ironic-ppc.sock"):
-        self.sock = IronicSocket()
+    def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT, timeout=None):
+        self.sock = IronicSocket(host=host, port=port, timeout=timeout)
         self.mem = PPCMemory(self.sock)
 
     def alloc_buf(self, buf, paddr=None):

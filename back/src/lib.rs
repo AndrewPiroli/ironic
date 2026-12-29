@@ -8,7 +8,7 @@ pub mod decode;
 pub mod interp;
 
 pub mod ipc;
-pub mod ppc;
+pub mod remote;
 
 #[cfg(have_ppcemu)]
 pub mod ppclle;

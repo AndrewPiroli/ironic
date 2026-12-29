@@ -85,7 +85,7 @@
 						"kind": "bin"
 					}
 				},
-				"args": ["-c", "starstruck-feature.elf", "-p"],
+				"args": ["-c", "starstruck-feature.elf", "-r"],
 				"cwd": "${workspaceFolder:root}"
 			},
 			{
@@ -104,7 +104,7 @@
 						"kind": "bin"
 					}
 				},
-				"args": ["-p"],
+				"args": ["-r"],
 				"cwd": "${workspaceFolder:root}"
 			},
 		]
