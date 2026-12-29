@@ -240,6 +240,12 @@ impl Bus {
     /// Does not advance `self.cycle`.
     pub fn step(&mut self, cpu_cycle: usize) -> anyhow::Result<()> {
         self.handle_step_hlwd(cpu_cycle)?;
+        if self.ohci0.frame_due(cpu_cycle) {
+            self.handle_ohci_frame(0, cpu_cycle)?;
+        }
+        if self.ohci1.frame_due(cpu_cycle) {
+            self.handle_ohci_frame(1, cpu_cycle)?;
+        }
         if self.io.has_completions() {
             self.poll_io()?;
         }
@@ -251,7 +257,9 @@ impl Bus {
 
     /// Whether `step()` would actually need to mutate anything right now.
     pub fn step_needs_write(&self, cpu_cycle: usize) -> bool {
-        self.step_would_mutate(cpu_cycle) || !self.tasks.is_empty() || self.io.has_completions()
+        self.step_would_mutate(cpu_cycle)
+            || self.ohci0.frame_due(cpu_cycle) || self.ohci1.frame_due(cpu_cycle)
+            || !self.tasks.is_empty() || self.io.has_completions()
     }
 
     /// Dispatch all of the pending tasks on the Bus.
@@ -282,6 +290,7 @@ impl Bus {
                     BusTask::PeIrqSync => self.handle_task_pe_irq_sync(),
                     BusTask::ExiDma { channel } => self.handle_task_exi_dma(channel)?,
                     BusTask::AhbReset(val, prev) => self.handle_ahb_reset(val, prev),
+                    BusTask::OhciIrqSync(idx) => self.handle_task_ohci_irq_sync(idx),
                 }
             } else {
                 idx += 1;

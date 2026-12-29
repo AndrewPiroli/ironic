@@ -141,8 +141,8 @@ impl Bus {
             aes: AesInterface::new(),
             sha: ShaInterface::new(),
             ehci: EhcInterface::new(),
-            ohci0: OhcInterface { idx: 0, ..Default::default() },
-            ohci1: OhcInterface { idx: 1, ..Default::default() },
+            ohci0: OhcInterface::new(0),
+            ohci1: OhcInterface::new(1),
             sd0: SDInterface::new_sd0(sd)?,
             sd1: SDInterface::new_sd1(),
 
@@ -161,8 +161,8 @@ impl Bus {
         self.aes = AesInterface::new();
         self.sha = ShaInterface::new();
         self.ehci = EhcInterface::new();
-        self.ohci0 = OhcInterface { idx: 0, ..Default::default() };
-        self.ohci1 = OhcInterface { idx: 1, ..Default::default() };
+        self.ohci0 = OhcInterface::new(0);
+        self.ohci1 = OhcInterface::new(1);
         self.sd0.reset();
         self.sd1.reset();
 

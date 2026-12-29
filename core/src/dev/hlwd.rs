@@ -767,11 +767,11 @@ impl Bus {
         self.sd1.ahb_reset_asserted = val & RST_SDI == 0;
 
         if entered_reset & RST_USB != 0 {
-            self.ohci0 = OhcInterface { idx: 0, ..Default::default() };//::new(0)
-            self.ohci1 = OhcInterface { idx: 1, ..Default::default() };//::new(1)
+            self.ohci0 = OhcInterface::new(0);
+            self.ohci1 = OhcInterface::new(1);
             self.ehci = EhcInterface::new();
-            // self.handle_task_ohci_irq_sync(0);
-            // self.handle_task_ohci_irq_sync(1);
+            self.handle_task_ohci_irq_sync(0);
+            self.handle_task_ohci_irq_sync(1);
         }
         self.ohci0.ahb_reset_asserted = val & RST_USB == 0;
         self.ohci1.ahb_reset_asserted = val & RST_USB == 0;

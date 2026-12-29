@@ -65,6 +65,9 @@ pub enum BusTask {
 
     /// HW_RESET_AHB changed
     AhbReset(u32, u32),
+
+    /// OHCI registers were written to, recompute its IRQ line
+    OhciIrqSync(usize),
 }
 
 /// An entry kept by the [Bus], representing some task to-be-completed.
