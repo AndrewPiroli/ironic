@@ -5,8 +5,10 @@
 //! textures are kept until then (or until a frame boundary, to be lenient).
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher, BuildHasherDefault};
 use std::sync::Arc;
+
+use fxhash::FxHasher64;
 
 use crate::bus::Bus;
 use crate::bus::prim::*;
@@ -45,11 +47,11 @@ pub struct TextureCache {
     tlut: Vec<u16>,
     epoch: u64,
     /// Decoded textures, and the epoch they were last checked against memory
-    entries: HashMap<TexKey, (u64, Arc<Texture>)>,
+    entries: HashMap<TexKey, (u64, Arc<Texture>), BuildHasherDefault<FxHasher64>>,
 }
 impl Default for TextureCache {
     fn default() -> Self {
-        Self { tlut: vec![0; TLUT_ENTRIES], epoch: 0, entries: HashMap::new() }
+        Self { tlut: vec![0; TLUT_ENTRIES], epoch: 0, entries: HashMap::with_hasher(BuildHasherDefault::<FxHasher64>::default()) }
     }
 }
 impl TextureCache {

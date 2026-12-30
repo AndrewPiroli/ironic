@@ -40,7 +40,7 @@ impl Default for BlittingProcessor {
         let mut regs = [0; 0x100];
         // Not every guest sets up the TEV swap tables, and all-zero ones turn everything gray.
         // Start with identity tables.  This seems to match real hardware.
-        for table in regs[0xf6..=0xfd].chunks_exact_mut(2) {
+        for table in regs[0xf6..=0xfd].as_chunks_mut::<2>().0 {
             table.copy_from_slice(&[0b01_00, 0b11_10]);
         }
         Self { regs, mask: 0x00ff_ffff, tev_color: [[0; 2]; 4], tev_konst: [[0; 2]; 4] }

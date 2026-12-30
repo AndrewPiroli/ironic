@@ -4,8 +4,11 @@
 #![allow(non_snake_case)]
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::Arc;
+
+use fxhash::FxHasher64;
 
 #[cfg(not(unix))]
 use anyhow::bail;
@@ -186,11 +189,13 @@ pub struct Gl {
     max_env: usize,
     /// Scratch space for depth conversion
     depth: Vec<u32>,
+
+    #[allow(clippy::type_complexity)] // FIXME ?
     /// Texture objects, along with what was last uploaded to them.  Each texture unit gets its
     /// own, as the sampling parameters are part of the object.
-    textures: HashMap<(u32, TexKey), (u32, Arc<Texture>)>,
+    textures: HashMap<(u32, TexKey), (u32, Arc<Texture>), BuildHasherDefault<FxHasher64>>,
     /// Fragment programs emulating TEV
-    programs: HashMap<TevKey, u32>,
+    programs: HashMap<TevKey, u32, BuildHasherDefault<FxHasher64>>,
 }
 
 impl Gl {
@@ -229,7 +234,7 @@ impl Gl {
             (f.glFrontFace)(GL_CCW);
         }
         let depth = vec![0; EFB_WIDTH * EFB_HEIGHT];
-        Ok(Self { f, blend_equation, max_env, depth, textures: HashMap::new(), programs: HashMap::new() })
+        Ok(Self { f, blend_equation, max_env, depth, textures: HashMap::with_hasher(BuildHasherDefault::<FxHasher64>::default()), programs: HashMap::with_hasher(BuildHasherDefault::<FxHasher64>::default()) })
     }
 
     fn set_enabled(&self, cap: u32, enabled: bool) {

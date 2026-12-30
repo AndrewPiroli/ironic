@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
+use fxhash::FxHasher64;
 use parking_lot::{Mutex, MutexGuard};
 
 use crate::bus::prim::*;
@@ -43,21 +45,21 @@ impl Clone for Efb {
 #[derive(Debug, Clone)]
 pub struct EfbPlanes {
     /// ARGB8888
-    color: Vec<u32>,
+    color: Box<[u32]>,
     /// 24-bit depth, stored zero-extended
-    depth: Vec<u32>,
+    depth: Box<[u32]>,
     /// Modified by something other than the renderer since it last looked
     dirty: bool,
     /// CPU writes since then by window offset, to redo on top of anything read back
-    pokes: HashMap<usize, u32>,
+    pokes: HashMap<usize, u32, BuildHasherDefault<FxHasher64>>,
 }
 impl Default for EfbPlanes {
     fn default() -> Self {
         Self {
-            color: vec![0; EFB_WIDTH * EFB_HEIGHT],
-            depth: vec![0; EFB_WIDTH * EFB_HEIGHT],
+            color: vec![0; EFB_WIDTH * EFB_HEIGHT].into_boxed_slice(),
+            depth: vec![0; EFB_WIDTH * EFB_HEIGHT].into_boxed_slice(),
             dirty: true,
-            pokes: HashMap::new(),
+            pokes: HashMap::with_hasher(BuildHasherDefault::<FxHasher64>::default()),
         }
     }
 }

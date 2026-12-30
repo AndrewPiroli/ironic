@@ -24,7 +24,6 @@ pub(crate) mod bindings {
 static mut LIBPPCEMU_BUS: *mut RwLock<Bus> = core::ptr::dangling_mut();
 #[thread_local]
 static mut LIBPPCEMU_MEMORIES: *const SystemMemories = core::ptr::dangling();
-// Same idea for the EFB: another handle onto its own lock (see decode_efb_addr).  Owned by a Box.
 #[thread_local]
 static mut LIBPPCEMU_EFB: *const Efb = core::ptr::null();
 #[thread_local]
@@ -140,8 +139,7 @@ unsafe fn try_ram_fast_path(addr: u32, len: core::ffi::c_uint, data: *mut core::
     true
 }
 
-/// Same as `try_ram_fast_path`, but for 32-bit accesses to the EFB window, which is all the
-/// hardware supports.  Anything else falls back to the Bus-locked path.
+/// Same as `try_ram_fast_path`. Anything else falls back to the Bus-locked path.
 unsafe fn try_efb_fast_path(addr: u32, len: core::ffi::c_uint, data: *mut core::ffi::c_void, is_write: bool) -> bool {
     if len != 4 { return false; }
     let Some(handle) = decode_efb_addr(addr) else { return false; };
