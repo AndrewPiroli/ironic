@@ -5,6 +5,8 @@
 #![allow(dead_code)]
 use ironic_core::bus::{Bus, SystemMemories};
 use ironic_core::bus::prim::{Device, Requester};
+use ironic_core::bus::decode::decode_efb_addr;
+use ironic_core::dev::hlwd::compat::gx::efb::Efb;
 use ironic_core::dev::hlwd::irq::*;
 use std::sync::Arc;
 use parking_lot::RwLock;
@@ -22,6 +24,8 @@ pub(crate) mod bindings {
 static mut LIBPPCEMU_BUS: *mut RwLock<Bus> = core::ptr::dangling_mut();
 #[thread_local]
 static mut LIBPPCEMU_MEMORIES: *const SystemMemories = core::ptr::dangling();
+#[thread_local]
+static mut LIBPPCEMU_EFB: *const Efb = core::ptr::null();
 #[thread_local]
 static mut TLS_INIT: bool = false;
 
@@ -135,6 +139,26 @@ unsafe fn try_ram_fast_path(addr: u32, len: core::ffi::c_uint, data: *mut core::
     true
 }
 
+/// Same as `try_ram_fast_path`. Anything else falls back to the Bus-locked path.
+unsafe fn try_efb_fast_path(addr: u32, len: core::ffi::c_uint, data: *mut core::ffi::c_void, is_write: bool) -> bool {
+    if len != 4 { return false; }
+    let Some(handle) = decode_efb_addr(addr) else { return false; };
+    let off = (addr & handle.mask) as usize;
+    let efb = unsafe { &*LIBPPCEMU_EFB };
+
+    unsafe {
+        if is_write {
+            let mut raw = [0u8; 4];
+            (data as *const u8).copy_to_nonoverlapping(raw.as_mut_ptr(), 4);
+            efb.write_word(off, u32::from_be_bytes(raw));
+        } else {
+            let val = efb.read_word(off);
+            (data as *mut u8).copy_from_nonoverlapping(val.to_be_bytes().as_ptr(), 4);
+        }
+    }
+    true
+}
+
 unsafe extern "C" fn bus_hook(
     _emu: *mut bindings::ppcemu_state,
     addr: u32,
@@ -169,6 +193,9 @@ unsafe extern "C" fn bus_hook(
         }
 
         if try_ram_fast_path(addr, len, data, is_write) {
+            return;
+        }
+        if try_efb_fast_path(addr, len, data, is_write) {
             return;
         }
 
@@ -305,7 +332,11 @@ impl PpcEmu {
         use bindings::*;
         let temp = bus.clone();
         LIBPPCEMU_BUS = Arc::into_raw(temp) as *mut RwLock<Bus>;
-        let memories = bus.read().memories.clone();
+        let (memories, efb) = {
+            let b = bus.read();
+            (b.memories.clone(), b.hlwd.gx.efb.handle())
+        };
+        LIBPPCEMU_EFB = Box::into_raw(Box::new(efb));
         LIBPPCEMU_MEMORIES = Arc::into_raw(memories);
         TLS_INIT = true;
         let state = ppcemu_init(ppcemu_cpu_model_PPCEMU_CPU_MODEL_BROADWAY, Some(bus_hook), 243000, 3);
@@ -397,6 +428,8 @@ impl Drop for PpcEmu {
             LIBPPCEMU_BUS = core::ptr::null_mut();
             drop(Arc::from_raw(LIBPPCEMU_MEMORIES));
             LIBPPCEMU_MEMORIES = core::ptr::dangling();
+            drop(Box::from_raw(LIBPPCEMU_EFB as *mut Efb));
+            LIBPPCEMU_EFB = core::ptr::null();
         }
     }}
 }
@@ -446,6 +479,12 @@ impl Backend for PpcEmu {
             const TICKS_PER_TB: u64 = 4 * 3; // 4 * c2b_mult
             let mut current_bus_khz: u64 = 243_000;
             let mut tb_remainder: u64 = 0;
+            // The GX worker runs in host time, while our timebase only counts instructions (and
+            // races ahead when idle).  Don't let it fall too far behind, or guests time out waiting
+            // on work that hardware would have finished long ago.  This is about 2ms of guest time.
+            const GX_MAX_BUSY_POLLS: u32 = 128;
+            let gx_signal = self.bus.read().hlwd.gx.signal.clone();
+            let mut gx_busy_polls: u32 = 0;
             let mut pending_vi_dots: u64 = 0;
             let mut vi_dot_increment: u64 = 4 * 525 * 1024 * 30_000;
             let mut vi_dot_denom: u64 = current_bus_khz * 1000 * 1_001;
@@ -458,6 +497,12 @@ impl Backend for PpcEmu {
                     continue;
                 }
                 steps_since_reset_poll = 0;
+
+                gx_busy_polls = if gx_signal.busy() { gx_busy_polls + 1 } else { 0 };
+                if gx_busy_polls >= GX_MAX_BUSY_POLLS {
+                    gx_signal.wait_idle();
+                    gx_busy_polls = 0;
+                }
 
                 // Advance VI's dot clock in lockstep with the emulated timebase so display
                 // interrupts (and the beam position) actually move.

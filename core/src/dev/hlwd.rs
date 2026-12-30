@@ -339,7 +339,7 @@ impl Hollywood {
         let pi_irq_callback = self.pi.pi_irq_callback.take();
         self.pi = compat::pi::ProcessorInterface::default();
         self.pi.pi_irq_callback = pi_irq_callback;
-        self.gx = compat::gx::GX::default();
+        self.gx.reset();
         self.pi_fifo = compat::pi_fifo::ProcessorInterfaceFIFO;
         self.dsp.reset();
         self.exi = compat::exi::EXInterface::new();
@@ -502,6 +502,7 @@ impl MmioDevice for Hollywood {
             0x180 => {
                 info!(target: "HLWD", "compat={val:08x}");
                 self.di.compat_hi_address = (val & 0x0000_1000) == 0x0000_1000;
+                self.gx.cp.set_expanded_addressing(val & 0x0000_2000 != 0);
                 self.compat = val;
             },
             0x184 => {

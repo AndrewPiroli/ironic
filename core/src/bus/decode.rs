@@ -83,15 +83,27 @@ impl SystemMemories {
     }
 }
 
+/// Decode `addr` if it falls in the EFB window.  Like `decode_ram_addr`, this is a pure function
+/// of the address, so callers can use it without the Bus and go straight to the EFB's own lock
+/// (`Efb::handle`/`read_word`/`write_word`).
+pub fn decode_efb_addr(addr: u32) -> Option<DeviceHandle> {
+    match (addr & 0xffff_0000) >> 16 {
+        0x0800..=0x08ff => Some(EFB_HANDLE),
+        _ => None,
+    }
+}
+
 impl Bus {
     /// Decode a physical address into some handle for a particlar device.
     pub fn decode_phys_addr(&self, addr: u32) -> Option<DeviceHandle> {
         if let Some(handle) = self.memories.decode_mem_addr(addr) {
             return Some(handle);
         }
+        if let Some(handle) = decode_efb_addr(addr) {
+            return Some(handle);
+        }
 
-        let hi_bits = (addr & 0xffff_0000) >> 16;
-        match hi_bits {
+        match (addr & 0xffff_0000) >> 16 {
             0x0d01 | 0x0d81 => Some(NAND_HANDLE),
             0x0d02 | 0x0d82 => Some(AES_HANDLE),
             0x0d03 | 0x0d83 => Some(SHA_HANDLE),
@@ -100,8 +112,6 @@ impl Bus {
             0x0d06 | 0x0d86 => Some(OHCI1_HANDLE),
             0x0d07 | 0x0d87 => Some(SDHC0_HANDLE),
             0x0d08 | 0x0d88 => Some(SDHC1_HANDLE),
-
-            0x0800..=0x08ff => Some(EFB_HANDLE),
 
             0x0c00 | 0x0d00 |
             0x0d80 | 0x0d8b => self.resolve_hlwd(addr),
