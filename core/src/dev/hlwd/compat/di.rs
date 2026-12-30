@@ -8,6 +8,9 @@ use crate::bus::mmio::*;
 use crate::bus::prim::*;
 use crate::bus::task::*;
 use crate::dev::hlwd::compat::pi::FlipperIrq;
+use std::sync::Arc;
+use parking_lot::Mutex;
+use crate::bus::io::*;
 use crate::mem::BigEndianMemory;
 use crate::mem::WriteOption;
 
@@ -87,7 +90,9 @@ pub struct DriveInterface {
     dicfg: u32,
 
     /// Backing store for the emulated disc image, if one was provided.
-    disc: Option<BigEndianMemory>,
+    disc: Option<Backing>,
+    /// Size of `disc` in bytes (the image never changes size).
+    disc_len: usize,
     /// Whether `disc` looks like a genuine GameCube/Wii disc image, as opposed to
     /// some other data burned to a DVD-R.
     genuine: bool,
@@ -101,7 +106,10 @@ impl DriveInterface {
     pub fn new(dvd: Option<&Path>) -> Self {
         let disc = dvd.and_then(|path| {
             match BigEndianMemory::from_file(path, WriteOption::None) {
-                Ok(mem) => Some(mem),
+                Ok(mem) => {
+                    let len = mem.len();
+                    Some((Arc::new(Mutex::new(mem)), len))
+                }
                 Err(e) => {
                     warn!(target: "DI", "Failed to load {}: {e}", path.display());
                     None
@@ -109,21 +117,26 @@ impl DriveInterface {
             }
         });
 
-        let genuine = disc.as_ref().is_some_and(Self::looks_genuine);
-        if let (Some(disc), Some(path)) = (&disc, dvd) {
-            debug!(target: "DI", "Loaded {}: {} bytes, genuine={genuine}", path.display(), disc.data.len());
+        let (disc, disc_len) = match disc {
+            Some((d, l)) => (Some(d), l),
+            None => (None, 0),
+        };
+        let genuine = disc.as_ref().is_some_and(|d| Self::looks_genuine(&d.lock()));
+        if let (Some(_), Some(path)) = (&disc, dvd) {
+            debug!(target: "DI", "Loaded {}: {} bytes, genuine={genuine}", path.display(), disc_len);
         } else {
             debug!(target: "DI", "No disc image given, emulating an empty drive");
         }
 
-        Self { disc, genuine, ..Default::default() }
+        Self { disc, disc_len, genuine, ..Default::default() }
     }
 
     /// Reset the drive interface. The inserted disc (if any) stays inserted.
     pub fn reset(&mut self) {
         let disc = self.disc.take();
         let genuine = self.genuine;
-        *self = Self { disc, genuine, ..Default::default() };
+        let disc_len = self.disc_len;
+        *self = Self { disc, disc_len, genuine, ..Default::default() };
     }
 
     /// Genuine GameCube/Wii discs carry a magic word identifying their format at a
@@ -134,8 +147,10 @@ impl DriveInterface {
         wii || gcn
     }
 
-    /// Read `len` bytes at `off` from the backing disc image, returning the
-    /// resulting DMA payload, and updating `last_error` accordingly.
+    /// Start reading `len` bytes at `off` from the backing disc image. Range
+    /// errors are reported right away; a valid read is handed to the I/O
+    /// worker and completes in [Bus::handle_io_di], leaving TSTART set (the
+    /// drive is busy) until then.
     fn read_disc(&mut self, off: u64, len: usize) -> Option<BusTask> {
         let Some(disc) = &self.disc else {
             self.last_error = DI_STATUS_OK | DI_ERROR_OK;
@@ -148,21 +163,24 @@ impl DriveInterface {
         }
 
         let off = off as usize;
-        if off.checked_add(len).is_none_or(|end| end > disc.data.len()) {
+        if off.checked_add(len).is_none_or(|end| end > self.disc_len) {
             warn!(target: "DI", "read past end of disc image: offset {off:x}, length {len:x}, disc size {:x}",
-                disc.data.len());
+                self.disc_len);
             self.last_error = DI_STATUS_OK | DI_ERROR_LBA_OUT_OF_RANGE;
             return Some(BusTask::Di { error: true, dma: None });
         }
 
-        let mut buf = vec![0u8; len];
-        if disc.read_buf(off, &mut buf).is_err() {
-            self.last_error = DI_STATUS_OK | DI_ERROR_LBA_OUT_OF_RANGE;
-            return Some(BusTask::Di { error: true, dma: None });
-        }
+        Some(BusTask::IoSubmit(Box::new(IoRequest {
+            backing: disc.clone(),
+            off,
+            op: IoOp::Read { len },
+            kind: IoKind::Di,
+        })))
+    }
 
-        self.last_error = DI_STATUS_OK | DI_ERROR_OK;
-        Some(BusTask::Di { error: false, dma: Some(buf) })
+    /// Record the outcome of a disc read that went through the I/O worker.
+    fn note_read_result(&mut self, ok: bool) {
+        self.last_error = if ok { DI_STATUS_OK | DI_ERROR_OK } else { DI_STATUS_OK | DI_ERROR_LBA_OUT_OF_RANGE };
     }
 
     /// Whether DI currently has an unmasked, unacknowledged interrupt
@@ -249,9 +267,9 @@ impl DriveInterface {
             // Report the extent of the "user data area" so a reader can figure
             // out the disc's size, based on the file's actual length.
             DI_CMD_READ_PHYSINFO => {
-                if let Some(disc) = &self.disc {
+                if self.disc.is_some() {
                     let mut resp = [0u8; 2048];
-                    let last_psn = ((disc.data.len() as u64 / DVD_BLOCK_SIZE).saturating_sub(1)) as u32;
+                    let last_psn = ((self.disc_len as u64 / DVD_BLOCK_SIZE).saturating_sub(1)) as u32;
                     resp[4..8].copy_from_slice(&0u32.to_be_bytes());
                     resp[8..12].copy_from_slice(&last_psn.to_be_bytes());
                     let len = (self.dilength as usize).min(resp.len());
@@ -273,6 +291,15 @@ impl DriveInterface {
 }
 
 impl Bus {
+    /// A disc read finished on the I/O worker.
+    pub(crate) fn handle_io_di(&mut self, result: Result<Vec<u8>, String>) -> anyhow::Result<()> {
+        self.hlwd.di.note_read_result(result.is_ok());
+        match result {
+            Ok(buf) => self.handle_task_di(false, Some(buf)),
+            Err(_) => self.handle_task_di(true, None),
+        }
+    }
+
     pub fn handle_task_di(&mut self, error: bool, dma: Option<Vec<u8>>) -> anyhow::Result<()> {
         if let Some(data) = dma {
             let mask = if self.hlwd.di.compat_hi_address {0xffff_ffe0} else {0x03ff_ffe0};

@@ -187,8 +187,9 @@ fn main() -> anyhow::Result<()> {
                         Err(e) => println!("Emulator crashed! Failed to dump RAM: {e}"),
                     }
                     println!("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
-                    match bus.nand.data.dump_writes() {
-                        Ok(_) => println!("NAND WRITES DUMPED TO {}", bus.nand.data.write_index.load(Relaxed)),
+                    bus.io.sync();
+                    match bus.nand.data.lock().dump_writes() {
+                        Ok(_) => println!("NAND WRITES DUMPED TO {}", bus.nand.data.lock().write_index.load(Relaxed)),
                         Err(e) => println!("FAILED TO DUMP NAND WRITE DATA: {e}"),
                     }
                 } else {
@@ -229,7 +230,8 @@ fn main() -> anyhow::Result<()> {
                 std::process::exit(0);
             }
         };
-        match bus.nand.data.dump_writes() {
+        bus.io.sync();
+        match bus.nand.data.lock().dump_writes() {
             Ok(_) => info!(target: "MEMSAVE", "NAND writes saved sucessfully"),
             Err(e) => error!(target: "MEMSAVE", "NAND writes failed to save {e}"),
         }
@@ -281,7 +283,8 @@ fn main() -> anyhow::Result<()> {
             error!(target: "Other", "Failed to dump ram: {e:?}");
         }
     }
-    match bus_ref.nand.data.dump_writes() {
+    bus_ref.io.sync();
+    match bus_ref.nand.data.lock().dump_writes() {
         Ok(_) => info!(target: "MEMSAVE", "NAND writes saved sucessfully"),
         Err(e) => error!(target: "MEMSAVE", "NAND writes failed to save {e}"),
     }

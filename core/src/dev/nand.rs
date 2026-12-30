@@ -5,7 +5,10 @@ use std::path::Path;
 
 use crate::dev::nand::util::*;
 
+use std::sync::Arc;
+use parking_lot::Mutex;
 use crate::mem::*;
+use crate::bus::io::*;
 use crate::bus::*;
 use crate::bus::prim::*;
 use crate::bus::mmio::*;
@@ -126,7 +129,7 @@ pub struct NandRegisters {
 /// Representing the state of the NAND interface.
 pub struct NandInterface {
     /// Actual backing data for the NAND flash.
-    pub data: BigEndianMemory,
+    pub data: Backing,
     /// Set of registers associated with this interface.
     pub reg: NandRegisters,
 }
@@ -150,7 +153,7 @@ impl NandInterface {
             log::error!(target: "Other", "nand.bin incorrect size: < {NAND_SIZE}");
         }        
         Ok(NandInterface {
-            data,
+            data: Arc::new(Mutex::new(data)),
             reg,
         })
     }
@@ -161,19 +164,6 @@ impl NandInterface {
             _cycle: 0, current_page: 0, current_poff: 0,
         };
     }
-    /// Read data from the specified offset in the NAND flash into some buffer
-    pub fn read_data(&self, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
-        self.data.read_buf(off, dst)
-    }
-    /// Write the provided data to the specified offset in the NAND flash
-    pub fn write_data(&mut self, off: usize, src: &[u8]) -> anyhow::Result<()> {
-        self.data.write_buf(off, src)
-    }
-    /// Zero out the provided region in the NAND flash
-    pub fn clear_data(&mut self, off: usize, len: usize) -> anyhow::Result<()> {
-        self.data.memset(off, len, 0xff)
-    }
-
     pub fn send_addr(&mut self, x: u32) -> anyhow::Result<()> {
         let cmd = NandCmd::new(x)?;
         let addr2 = self.reg.addr2;
@@ -211,7 +201,8 @@ impl MmioDevice for NandInterface {
     fn read(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
         let val = match off { 
             //0x00 => self.reg.ctrl,
-            0x00 => 0x0000_0001,
+            // The busy bit stays set until the I/O worker finishes the command
+            0x00 => 0x0000_0001 | (self.reg.ctrl & 0x8000_0000),
             0x04 => self.reg.cfg,
             0x08 => self.reg.addr1,
             0x0c => self.reg.addr2,
@@ -251,19 +242,28 @@ impl MmioDevice for NandInterface {
     }
 }
 
+
 impl Bus {
     fn read_nand_regs(&mut self) -> NandRegisters {
         self.nand.reg
     }
 
+    /// Erase a block. The flash is updated by the I/O worker (posted).
     fn nand_erase_page(&mut self, cmd: &NandCmd, reg: &NandRegisters) -> anyhow::Result<()> {
         assert!(!cmd.ecc);
         assert!(!cmd.rd);
         let off = reg.addr2 as usize * NAND_PAGE_LEN;
-        self.nand.clear_data(off, NAND_BLOCK_LEN)
+        self.io.submit(IoRequest {
+            backing: self.nand.data.clone(),
+            off,
+            op: IoOp::Fill { len: NAND_BLOCK_LEN, val: 0xff },
+            kind: IoKind::Posted,
+        });
+        Ok(())
     }
 
-    /// Perform a NAND read into memory
+    /// Start a NAND page read. The flash is read by the I/O worker; the DMA
+    /// into memory and the command's completion happen in [Self::handle_io_nand_read].
     fn nand_read_page(&mut self, cmd: &NandCmd, reg: &NandRegisters) -> anyhow::Result<()> {
         let mut len = cmd.len as usize;
         // Ok, I have no idea why official software is trying to read with size != 0x800 or 0x840
@@ -276,37 +276,47 @@ impl Bus {
             }
             len = 0x840;
         }
-        // Read the source data from the NAND
-        let mut local_buf = vec![0; len];
-
         let off = reg.addr2 as usize * NAND_PAGE_LEN;
-        self.nand.read_data(off, &mut local_buf)?;
+        self.io.submit(IoRequest {
+            backing: self.nand.data.clone(),
+            off,
+            op: IoOp::Read { len },
+            kind: IoKind::NandRead { databuf: reg.databuf, eccbuf: reg.eccbuf, len, irq: cmd.irq },
+        });
+        Ok(())
+    }
 
-        //info!(target: "Other", "{:?}", local_buf.hex_dump());
+    /// The NAND page read finished on the I/O worker: do the DMA and complete the command.
+    pub(crate) fn handle_io_nand_read(&mut self, databuf: u32, eccbuf: u32, len: usize, irq: bool, result: Result<Vec<u8>, String>) -> anyhow::Result<()> {
+        let mut local_buf = match result {
+            Ok(b) => b,
+            Err(e) => bail!("NAND read failed on host: {e}"),
+        };
+        debug_assert_eq!(local_buf.len(), len);
+
         // Do the DMA writes to memory
-        self.dma_write(Requester::Soc, reg.databuf, &local_buf[..0x800])?;
-        self.dma_write(Requester::Soc, reg.eccbuf, &local_buf[0x800..])?;
+        self.dma_write(Requester::Soc, databuf, &local_buf[..0x800])?;
+        self.dma_write(Requester::Soc, eccbuf, &local_buf[0x800..])?;
 
         // Compute and write the ECC bytes for the data
         for i in 0..4 {
-            let addr = (reg.eccbuf ^ 0x40) + (i as u32 * 4);
+            let addr = (eccbuf ^ 0x40) + (i as u32 * 4);
             let new_ecc = calc_ecc(&mut local_buf[(i * 0x200)..]);
-            // let old_ecc = self.read32(addr);
-            //info!(target: "Other", "NND old_ecc={:08x} new_ecc={:08x}", old_ecc, new_ecc);
             self.dma_write(Requester::Soc, addr, &new_ecc.to_be_bytes())?;
         }
+        self.finish_nand_cmd(irq);
         Ok(())
     }
 
     /// Write a NAND page (its okay that this is a mess, for now..)
+    /// The guest's data is snapshotted here, the flash itself is updated by the I/O worker (posted).
     fn nand_write_page(&mut self, cmd: &NandCmd, reg: &NandRegisters) -> anyhow::Result<()> {
         // Read from memory
         let mut local_buf = vec![0; cmd.len as usize];
         self.dma_read(Requester::Soc, reg.databuf, &mut local_buf)?;
 
-        let off = (reg.current_page as usize * NAND_PAGE_LEN) + 
+        let off = (reg.current_page as usize * NAND_PAGE_LEN) +
             reg.current_poff as usize;
-        self.nand.write_data(off, &local_buf)?;
 
         if cmd.ecc {
             assert!(cmd.len == 0x800);
@@ -316,7 +326,19 @@ impl Bus {
                 self.dma_write(Requester::Soc, addr, &new_ecc.to_be_bytes())?;
             }
         }
+        self.io.post_write(self.nand.data.clone(), off, local_buf);
         Ok(())
+    }
+
+    /// Mark the current command completed, and raise the interrupt if the command asked for one.
+    fn finish_nand_cmd(&mut self, irq: bool) {
+        // Only on request: software that polls the IRQ (e.g. MINI) would otherwise see the one from
+        // a prefix command and consume a still-in-flight read.
+        if irq {
+            self.hlwd.irq.assert(HollywoodIrq::Nand, &mut self.hlwd.pi);
+        }
+        // Mark this command as completed
+        self.nand.reg.ctrl &= 0x7fff_ffff;
     }
 
     /// Handle a NAND command
@@ -325,6 +347,8 @@ impl Bus {
         let cmd = NandCmd::new(val)?;
         let reg = self.read_nand_regs();
         let mut next_cycle = 0;
+        // Commands that need host reads complete later, from the I/O worker.
+        let mut deferred = false;
 
         debug!(target: "NAND", "NND cmd={:?} addr={:05b} addr1={:08x} addr2={:08x} databuf={:08x} eccbuf={:08x} len={:08x}",
             cmd.opcd, cmd.addr, reg.addr1, reg.addr2, reg.databuf, reg.eccbuf, cmd.len);
@@ -356,7 +380,7 @@ impl Bus {
                     next_cycle = reg._cycle + 1;
                     self.nand_write_page(&cmd, &reg)?;
                 },
-                Read    => self.nand_read_page(&cmd, &reg)?,
+                Read    => { self.nand_read_page(&cmd, &reg)?; deferred = true; },
                 Erase   => self.nand_erase_page(&cmd, &reg)?,
                 _ => { bail!("NAND unknown cycle 1 opcd {:?}", cmd.opcd); },
             },
@@ -371,25 +395,11 @@ impl Bus {
             _ => { bail!("NAND desync cycle {}", reg._cycle); },
         }
 
-        // Get a mutable reference to the system devices and commit any state 
-        // that we need to change
-        {
-            // NOTE: Skyeye *always* asserts an IRQ?
-            self.hlwd.irq.assert(HollywoodIrq::Nand, &mut self.hlwd.pi);
-
-            // Assert an IRQ if requested in the command
-            //if cmd.irq { 
-            //    info!(target: "Other", "NND IRQ assert by cmd {:?}", cmd.opcd);
-            //    dev.hlwd.irq.assert(HollywoodIrq::Nand); 
-            //}
-
-            // Mark this command as completed
-            self.nand.reg.ctrl &= 0x7fff_ffff;
-            // Increment cycle counter for NAND state machine
-            self.nand.reg._cycle = next_cycle;
+        // Increment cycle counter for NAND state machine
+        self.nand.reg._cycle = next_cycle;
+        if !deferred {
+            self.finish_nand_cmd(cmd.irq);
         }
         Ok(())
     }
 }
-
-

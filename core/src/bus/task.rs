@@ -1,5 +1,6 @@
 use super::{SDHCTask, SdhcSlot};
 use crate::bus::prim::AccessContext;
+use crate::bus::io::IoRequest;
 
 
 /// Some type of indirect access (from memory interface to the DDR interface).
@@ -35,6 +36,9 @@ pub enum BusTask {
 
     /// A completed 32-byte burst from the PI FIFO.
     PiFifo([u8; 32]),
+
+    /// Hand a request to the host I/O worker.
+    IoSubmit(Box<IoRequest>),
 
     /// DI command finished
     Di { error: bool, dma: Option<Vec<u8>> },

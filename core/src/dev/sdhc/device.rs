@@ -108,6 +108,18 @@ impl SdDevice {
         }
     }
 
+    /// See [Card::io_span]. Only memory cards keep their data on the host disk.
+    pub(super) fn io_span(&mut self, len: usize) -> Option<(crate::bus::io::Backing, usize)> {
+        match self {
+            Self::Card(c) => c.io_span(len),
+            Self::Sdio(_) => None,
+        }
+    }
+
+    pub(super) fn is_card(&self) -> bool {
+        matches!(self, Self::Card(_))
+    }
+
     pub(super) fn read_data(&self, buf: &mut [u8]) -> anyhow::Result<()> {
         match self {
             Self::Card(c) => c.read_data(buf),
