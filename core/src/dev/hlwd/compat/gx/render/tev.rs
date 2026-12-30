@@ -387,6 +387,14 @@ impl TevKey {
         Ok(samples)
     }
 
+    pub fn stages(&self) -> usize {
+        self.stages.len()
+    }
+
+    pub fn ind_stages(&self) -> usize {
+        self.ind_stages.len()
+    }
+
     pub fn program(&self) -> String {
         let mut out = String::new();
         // Writing to a String can't fail

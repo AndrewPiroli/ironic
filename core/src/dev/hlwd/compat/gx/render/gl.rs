@@ -10,7 +10,7 @@ use std::sync::Arc;
 #[cfg(not(unix))]
 use anyhow::bail;
 use anyhow::{Context, ensure};
-use log::{error, info};
+use log::{error, info, warn};
 
 use super::{DrawJob, TextureBinding};
 use super::tev::TevKey;
@@ -77,6 +77,19 @@ const GL_TEXTURE_COORD_ARRAY: u32 = 0x8078;
 const GL_CLAMP_TO_EDGE: u32 = 0x812F;
 const GL_MIRRORED_REPEAT: u32 = 0x8370;
 const GL_PROGRAM_ERROR_POSITION: u32 = 0x864B;
+const GL_PROGRAM_ERROR_STRING: u32 = 0x8874;
+const GL_PROGRAM_NATIVE_ALU_INSTRUCTIONS: u32 = 0x8808;
+const GL_PROGRAM_NATIVE_TEX_INSTRUCTIONS: u32 = 0x8809;
+const GL_PROGRAM_NATIVE_TEX_INDIRECTIONS: u32 = 0x880A;
+const GL_MAX_PROGRAM_NATIVE_ALU_INSTRUCTIONS: u32 = 0x880E;
+const GL_MAX_PROGRAM_NATIVE_TEX_INSTRUCTIONS: u32 = 0x880F;
+const GL_MAX_PROGRAM_NATIVE_TEX_INDIRECTIONS: u32 = 0x8810;
+const GL_PROGRAM_NATIVE_TEMPORARIES: u32 = 0x88A6;
+const GL_MAX_PROGRAM_NATIVE_TEMPORARIES: u32 = 0x88A7;
+const GL_PROGRAM_NATIVE_PARAMETERS: u32 = 0x88AA;
+const GL_MAX_PROGRAM_NATIVE_PARAMETERS: u32 = 0x88AB;
+const GL_MAX_PROGRAM_ENV_PARAMETERS: u32 = 0x88B5;
+const GL_PROGRAM_UNDER_NATIVE_LIMITS: u32 = 0x88B6;
 const GL_PROGRAM_FORMAT_ASCII: u32 = 0x8875;
 const GL_FRAGMENT_PROGRAM: u32 = 0x8804;
 
@@ -133,6 +146,7 @@ gl_functions! {
     glGenProgramsARB(i32, *mut u32);
     glGenTextures(i32, *mut u32);
     glGetIntegerv(u32, *mut i32);
+    glGetProgramivARB(u32, u32, *mut i32);
     glProgramEnvParameter4fvARB(u32, u32, *const f32);
     glProgramStringARB(u32, u32, i32, *const c_void);
     glTexCoordPointer(i32, u32, i32, *const c_void);
@@ -168,6 +182,8 @@ pub struct Gl {
     f: Functions,
     /// GL 1.4, or EXT_blend_subtract
     blend_equation: Option<unsafe extern "C" fn(u32)>,
+    /// How many program environment parameters the driver has, which may be fewer than TEV wants
+    max_env: usize,
     /// Scratch space for depth conversion
     depth: Vec<u32>,
     /// Texture objects, along with what was last uploaded to them.  Each texture unit gets its
@@ -186,9 +202,21 @@ impl Gl {
         #[cfg(not(unix))]
         let (f, blend_equation): (Functions, Option<unsafe extern "C" fn(u32)>) = match lib {};
 
+        let max_env;
         unsafe {
             let string = |name| CStr::from_ptr((f.glGetString)(name)).to_string_lossy();
             info!(target: "GX", "OpenGL renderer: {} ({})", string(GL_RENDERER), string(GL_VERSION));
+
+            let limit = |name| {
+                let mut value = 0;
+                (f.glGetProgramivARB)(GL_FRAGMENT_PROGRAM, name, &mut value);
+                value
+            };
+            max_env = limit(GL_MAX_PROGRAM_ENV_PARAMETERS) as usize;
+            info!(target: "GX", "Fragment program limits: {} env params, {} native params, {} ALU, {} TEX, {} indirections, {} temps",
+                  max_env, limit(GL_MAX_PROGRAM_NATIVE_PARAMETERS),
+                  limit(GL_MAX_PROGRAM_NATIVE_ALU_INSTRUCTIONS), limit(GL_MAX_PROGRAM_NATIVE_TEX_INSTRUCTIONS),
+                  limit(GL_MAX_PROGRAM_NATIVE_TEX_INDIRECTIONS), limit(GL_MAX_PROGRAM_NATIVE_TEMPORARIES));
 
             (f.glDisable)(GL_DITHER);
             (f.glEnableClientState)(GL_VERTEX_ARRAY);
@@ -201,7 +229,7 @@ impl Gl {
             (f.glFrontFace)(GL_CCW);
         }
         let depth = vec![0; EFB_WIDTH * EFB_HEIGHT];
-        Ok(Self { f, blend_equation, depth, textures: HashMap::new(), programs: HashMap::new() })
+        Ok(Self { f, blend_equation, max_env, depth, textures: HashMap::new(), programs: HashMap::new() })
     }
 
     fn set_enabled(&self, cap: u32, enabled: bool) {
@@ -289,8 +317,23 @@ impl Gl {
             (f.glProgramStringARB)(GL_FRAGMENT_PROGRAM, GL_PROGRAM_FORMAT_ASCII, source.len() as i32, source.as_ptr().cast());
             let mut position = -1;
             (f.glGetIntegerv)(GL_PROGRAM_ERROR_POSITION, &mut position);
+            let (stages, indirect) = (key.stages(), key.ind_stages());
             if position != -1 {
-                error!(target: "GX", "TEV program failed to compile at {position}:\n{source}");
+                let message = CStr::from_ptr((f.glGetString)(GL_PROGRAM_ERROR_STRING)).to_string_lossy();
+                error!(target: "GX", "TEV program ({stages} stages, {indirect} indirect) failed to compile at {position}: {message}\n{source}");
+            } else {
+                let stat = |name| {
+                    let mut value = 0;
+                    (f.glGetProgramivARB)(GL_FRAGMENT_PROGRAM, name, &mut value);
+                    value
+                };
+                info!(target: "GX", "TEV program {program}: {stages} stages, {indirect} indirect, {} params, {} ALU, {} TEX, {} indirections, {} temps",
+                      stat(GL_PROGRAM_NATIVE_PARAMETERS), stat(GL_PROGRAM_NATIVE_ALU_INSTRUCTIONS),
+                      stat(GL_PROGRAM_NATIVE_TEX_INSTRUCTIONS), stat(GL_PROGRAM_NATIVE_TEX_INDIRECTIONS),
+                      stat(GL_PROGRAM_NATIVE_TEMPORARIES));
+                if stat(GL_PROGRAM_UNDER_NATIVE_LIMITS) == 0 {
+                    warn!(target: "GX", "TEV program {program} is over the hardware's native limits");
+                }
             }
             self.programs.insert(key.clone(), program);
         }
@@ -339,7 +382,7 @@ impl Gl {
 
         let f = &self.f;
         unsafe {
-            for (i, v) in state.tev.env.iter().enumerate() {
+            for (i, v) in state.tev.env.iter().take(self.max_env).enumerate() {
                 (f.glProgramEnvParameter4fvARB)(GL_FRAGMENT_PROGRAM, i as u32, v.as_ptr());
             }
 
