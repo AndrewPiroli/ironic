@@ -35,6 +35,7 @@ const DI_CMD_READ_DVDR:       u32 = 0xd000_0000;
 const DI_CMD_READ_PHYSINFO:   u32 = 0xad00_0000;
 const DI_CMD_GET_STATUS:      u32 = 0xe000_0000;
 const DI_CMD_STOP_MOTOR:      u32 = 0xe300_0000;
+const DI_CMD_AUDIO_BUF_CFG:   u32 = 0xe400_0000;
 
 /// Upper byte of a drive status word, represents the status
 const DI_STATUS_OK:           u32 = 0x0 << 24;
@@ -212,7 +213,7 @@ impl DriveInterface {
             },
 
             // Pretend that it succeeded
-            DI_CMD_STOP_MOTOR => {
+            DI_CMD_STOP_MOTOR | DI_CMD_AUDIO_BUF_CFG => {
                 Some(BusTask::Di { error: false, dma: None})
             },
 

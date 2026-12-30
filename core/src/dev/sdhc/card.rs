@@ -141,6 +141,7 @@ impl Card {
             (false, 3)  => (Some(self.cmd3(argument)), None),
             (false, 9)  => (Some(self.cmd9(argument)), None),
             (false, 7)  => (self.cmd7(argument), None),
+            (false, 10) => (Some(self.cmd10(argument)), None),
             (false, 16) => (Some(self.cmd16(argument)), None),
             (false, 18) => (Some(self.cmd18(argument)), Some(TxDir::Read)),
             (false, 25) => (Some(self.cmd25(argument)), Some(TxDir::Write)),
@@ -241,6 +242,9 @@ impl Card {
     }
     fn cmd9(&mut self, _argument: u32) -> Response {
         Response::R2(self.csd.0)
+    }
+    fn cmd10(&mut self, _argument: u32) -> Response {
+        Response::R2(self.cid.0)
     }
     fn cmd7(&mut self, argument: u32) -> Option<Response> {
         let selected_addr = (argument >> 16) as u16;
