@@ -209,7 +209,15 @@ impl Gl {
 
         let max_env;
         unsafe {
-            let string = |name| CStr::from_ptr((f.glGetString)(name)).to_string_lossy();
+            let string = |name|{
+                let strptr = (f.glGetString)(name);
+                if strptr.is_null() {
+                    std::borrow::Cow::Borrowed("glGetString returned nullptr")
+                }
+                else {
+                    CStr::from_ptr(strptr).to_string_lossy()
+                }
+            };
             info!(target: "GX", "OpenGL renderer: {} ({})", string(GL_RENDERER), string(GL_VERSION));
 
             let limit = |name| {
@@ -324,7 +332,12 @@ impl Gl {
             (f.glGetIntegerv)(GL_PROGRAM_ERROR_POSITION, &mut position);
             let (stages, indirect) = (key.stages(), key.ind_stages());
             if position != -1 {
-                let message = CStr::from_ptr((f.glGetString)(GL_PROGRAM_ERROR_STRING)).to_string_lossy();
+                let message = (f.glGetString)(GL_PROGRAM_ERROR_STRING);
+                let message = if !message.is_null() {
+                    CStr::from_ptr(message).to_string_lossy()
+                } else {
+                    std::borrow::Cow::Borrowed("glGetString retuned nullptr")
+                };
                 error!(target: "GX", "TEV program ({stages} stages, {indirect} indirect) failed to compile at {position}: {message}\n{source}");
             } else {
                 let stat = |name| {
