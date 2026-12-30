@@ -207,7 +207,15 @@ impl Gl {
     pub fn new() -> anyhow::Result<Self> {
         let lib = create_context().context("Failed to create an offscreen GL context")?;
         #[cfg(unix)]
-        let (f, blend_equation) = (Functions::load(&lib)?, unsafe { lib.sym("glBlendEquation") }.ok());
+        let (f, blend_equation): (Functions, Option<unsafe extern "C" fn(u32)>) = {
+            let f = Functions::load(&lib)?;
+            let blend_equation = unsafe { lib.sym("glBlendEquation") }
+                .or_else(|_| unsafe { lib.sym("glBlendEquationEXT") }).ok();
+            if blend_equation.is_none() {
+                warn!(target: "GX", "No blend equation support; reverse-subtract blending will be incorrect");
+            }
+            (f, blend_equation)
+        };
         #[cfg(not(unix))]
         let (f, blend_equation): (Functions, Option<unsafe extern "C" fn(u32)>) = match lib {};
 
