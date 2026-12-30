@@ -153,7 +153,7 @@ impl DrawJob {
     }
 }
 
-/// Owns the GL context, so it has to stay on the thread that created it
+/// Owns the GL context
 pub struct Renderer {
     gl: gl::Gl,
     /// Triangles not handed to GL yet, since what comes next often shares their state.  Guests

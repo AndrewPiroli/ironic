@@ -1,4 +1,5 @@
 #![deny(unsafe_op_in_unsafe_fn)]
+#![feature(negative_impls)]
 
 /// Emulated CPU state and common operations.
 pub mod cpu;

@@ -198,6 +198,10 @@ pub struct Gl {
     programs: HashMap<TevKey, u32, BuildHasherDefault<FxHasher64>>,
 }
 
+// Gl context is not thread-safe
+impl !Send for Gl {}
+impl !Sync for Gl {}
+
 impl Gl {
     /// Create a context that isn't attached to any window, and make it current on this thread
     pub fn new() -> anyhow::Result<Self> {
