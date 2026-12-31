@@ -120,8 +120,8 @@ pub struct Bus {
     pub ehci: EhcInterface,
     pub ohci0: OhcInterface,
     pub ohci1: OhcInterface,
-    pub sd0: SDInterface,
-    pub sd1: SDInterface,
+    pub sd0: Box<SDInterface>,
+    pub sd1: Box<SDInterface>,
 
     /// Queue for pending work on I/O devices.
     pub tasks: Vec<Task>,

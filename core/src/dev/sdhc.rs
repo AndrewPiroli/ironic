@@ -261,12 +261,12 @@ pub struct SDInterface {
 }
 
 impl SDInterface {
-    pub fn new_sd0(sd: Option<&Path>) -> anyhow::Result<Self> {
-        Ok(Self::new(SdhcSlot::Sd0, SdDevice::Card(Card::new(sd)?)))
+    pub fn new_sd0(sd: Option<&Path>) -> anyhow::Result<Box<Self>> {
+        Ok(Box::new(Self::new(SdhcSlot::Sd0, SdDevice::Card(Card::new(sd)?))))
     }
 
-    pub fn new_sd1() -> Self {
-        Self::new(SdhcSlot::Sd1, SdDevice::Sdio(WiFi4318::new()))
+    pub fn new_sd1() -> Box<Self> {
+        Box::new(Self::new(SdhcSlot::Sd1, SdDevice::Sdio(WiFi4318::new())))
     }
 
     fn new(slot: SdhcSlot, device: SdDevice) -> Self {

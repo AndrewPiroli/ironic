@@ -75,6 +75,7 @@ impl CommandType {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(super) enum SdDevice {
     Card(Card),
     Sdio(WiFi4318),
