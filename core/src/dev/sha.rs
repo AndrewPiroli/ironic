@@ -33,6 +33,7 @@ pub struct ShaInterface {
 
     /// The internal state of the SHA-1 engine.
     state: util::Sha1State,
+    pub(crate) ahb_reset_asserted: bool,
 }
 impl ShaInterface {
     pub fn new() -> Self {
@@ -40,6 +41,7 @@ impl ShaInterface {
             state: util::Sha1State::new(),
             ctrl: 0,
             src: 0,
+            ahb_reset_asserted: false,
         }
     }
     ///// Reset the state of the SHA interface.
@@ -58,6 +60,10 @@ impl MmioDevice for ShaInterface {
     type Width = u32;
 
     fn read(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
+        if self.ahb_reset_asserted {
+            warn!(target: "SHA", "Attempted to read SHA interface while under AHB reset");
+            return Ok(BusPacket::Word(0));
+        }
         let val = match off {
             0x00 => 0, //self.ctrl,
             0x08 => self.state.digest[0],
@@ -71,6 +77,10 @@ impl MmioDevice for ShaInterface {
     }
 
     fn write(&mut self, _access: AccessContext, off: usize, val: u32) -> anyhow::Result<Option<BusTask>> {
+        if self.ahb_reset_asserted {
+            warn!(target: "SHA", "Attempted to write SHA interface while under AHB reset");
+            return Ok(None);
+        }
         match off {
             0x00 => {
                 self.ctrl = val;

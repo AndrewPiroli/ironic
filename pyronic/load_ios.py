@@ -9,8 +9,8 @@ from pyronic.ios import *
 if len(argv) < 2:
     print("Please provide an IOS to load!")
     exit(1)
-if int(argv[1]) > 255 or int(argv[1]) < 3:
-    print("Invalid range [3-255]")
+if int(argv[1]) > 257 or int(argv[1]) < 3:
+    print("Invalid range [3-257]")
     exit(1)
 ios_tid = 0x0000000100000000 | int(argv[1])
 

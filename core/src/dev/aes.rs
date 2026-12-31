@@ -54,6 +54,7 @@ pub struct AesInterface {
     key_fifo: VecDeque<u8>,
     iv_fifo: VecDeque<u8>,
     iv_buffer: [u8; 0x10],
+    pub(crate) ahb_reset_asserted: bool,
 }
 impl AesInterface {
     pub fn new() -> Self {
@@ -63,7 +64,8 @@ impl AesInterface {
             dst: 0,
             key_fifo: VecDeque::with_capacity(0x10),
             iv_fifo: VecDeque::with_capacity(0x10),
-            iv_buffer: [0; 0x10]
+            iv_buffer: [0; 0x10],
+            ahb_reset_asserted: false,
         }
     }
 }
@@ -72,6 +74,10 @@ impl MmioDevice for AesInterface {
     type Width = u32;
 
     fn read(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
+        if self.ahb_reset_asserted {
+            warn!(target: "AES", "Attempted to read AES interface while under AHB reset");
+            return Ok(BusPacket::Word(0));
+        }
         match off {
             //0x00 => BusPacket::Word(self.ctrl),
             0x00 => Ok(BusPacket::Word(0)),
@@ -80,6 +86,10 @@ impl MmioDevice for AesInterface {
     }
 
     fn write(&mut self, _access: AccessContext, off: usize, val: u32) -> anyhow::Result<Option<BusTask>> {
+        if self.ahb_reset_asserted {
+            warn!(target: "AES", "Attempted to write AES interface while under AHB reset");
+            return Ok(None);
+        }
         match off {
             0x00 => {
                 self.ctrl = val;

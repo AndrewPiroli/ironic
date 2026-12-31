@@ -258,6 +258,7 @@ pub struct SDInterface {
     pio_rd: Mutex<PioReadBuf>,
     /// Words received so far for the PIO write block.
     pio_wr: Vec<u8>,
+    pub(crate) ahb_reset_asserted: bool,
 }
 
 impl SDInterface {
@@ -283,6 +284,7 @@ impl SDInterface {
             dma_inflight: false,
             pio_rd: Mutex::new(PioReadBuf::default()),
             pio_wr: Vec::new(),
+            ahb_reset_asserted: false,
         };
         new.init_hwinit_regs();
         if slot == SdhcSlot::Sd1 {
@@ -837,27 +839,47 @@ impl SDInterface {
 impl MmioDeviceMultiWidth for SDInterface {
     // The bus hands us big-endian offsets; the register file is little-endian.
     fn read8(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
+        if self.ahb_reset_asserted {
+            warn!(target: self.slot.log_target(), "Attempted to read SDHC interface while under AHB reset");
+            return Ok(BusPacket::Byte(0));
+        }
         let reg_off = off ^ 0x3;
         let shift = (reg_off & 0x3) * 8;
         let word = self.raw_read(reg_off & !0x3);
         Ok(BusPacket::Byte(((word >> shift) & 0xff) as u8))
     }
     fn read16(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
+        if self.ahb_reset_asserted {
+            warn!(target: self.slot.log_target(), "Attempted to read SDHC interface while under AHB reset");
+            return Ok(BusPacket::Half(0));
+        }
         let reg_off = off ^ 0x2;
         let shift = (reg_off & 0x3) * 8;
         let word = self.raw_read(reg_off & !0x3);
         Ok(BusPacket::Half(((word >> shift) & 0xffff) as u16))
     }
     fn write8(&mut self, access: AccessContext, off: usize, val: u8) -> anyhow::Result<Option<BusTask>> {
+        if self.ahb_reset_asserted {
+            warn!(target: self.slot.log_target(), "Attempted to write SDHC interface while under AHB reset");
+            return Ok(None);
+        }
         let (aligned_off, merged) = self.merge_sub_write(off, 1, val as u32);
         self.write32(access, aligned_off, merged)
     }
     fn write16(&mut self, access: AccessContext, off: usize, val: u16) -> anyhow::Result<Option<BusTask>> {
+        if self.ahb_reset_asserted {
+            warn!(target: self.slot.log_target(), "Attempted to write SDHC interface while under AHB reset");
+            return Ok(None);
+        }
         let (aligned_off, merged) = self.merge_sub_write(off, 2, val as u32);
         self.write32(access, aligned_off, merged)
     }
 
     fn read32(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
+        if self.ahb_reset_asserted {
+            warn!(target: self.slot.log_target(), "Attempted to read SDHC interface while under AHB reset");
+            return Ok(BusPacket::Word(0));
+        }
         trace!(target: self.slot.log_target(), "MMIO read: 0x{off:x}");
         if off == SDRegisters::BufferDataPort.base_offset() {
             return self.read_buffer_data_port();
@@ -866,6 +888,10 @@ impl MmioDeviceMultiWidth for SDInterface {
     }
 
     fn write32(&mut self, _access: AccessContext, off: usize, val: u32) -> anyhow::Result<Option<BusTask>> {
+        if self.ahb_reset_asserted {
+            warn!(target: self.slot.log_target(), "Attempted to write SDHC interface while under AHB reset");
+            return Ok(None);
+        }
         debug!(target: self.slot.log_target(), "MMIO write: 0x{off:x} = 0x{val:x}");
         let old = self.raw_read(off);
         let regs = SDRegisters::get_affected_registers(off, old, val);
@@ -956,7 +982,7 @@ impl Bus {
     /// The SDHC interrupt output is a level: (status & signal enable) != 0. Hollywood
     /// re-latches its flag on ack while the level is still high, so an interrupt raised
     /// while the guest is mid-ISR can't be lost.
-    fn sdhc_sync_irq(&mut self, slot: SdhcSlot) {
+    pub(crate) fn sdhc_sync_irq(&mut self, slot: SdhcSlot) {
         let level = self.sdhc(slot).interrupt_signaled();
         self.hlwd.irq.set_level(slot.irq(), level, &mut self.hlwd.pi);
     }
@@ -1027,6 +1053,9 @@ impl Bus {
     }
 
     pub(crate) fn handle_task_sdhc(&mut self, _access: AccessContext, slot: SdhcSlot, task: SDHCTask) {
+        if self.sdhc(slot).ahb_reset_asserted {
+            return;
+        }
         let log = slot.log_target();
         match task {
             SDHCTask::RaiseInt => {

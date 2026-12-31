@@ -2,6 +2,11 @@ use crate::bus::*;
 use crate::bus::prim::*;
 use crate::bus::mmio::*;
 use crate::bus::task::*;
+use crate::dev::aes::AesInterface;
+use crate::dev::ehci::EhcInterface;
+use crate::dev::ohci::OhcInterface;
+use crate::dev::sdhc::SdhcSlot;
+use crate::dev::sha::ShaInterface;
 
 use anyhow::bail;
 use log::{error, warn, info, debug};
@@ -507,7 +512,9 @@ impl MmioDevice for Hollywood {
             },
             0x184 => {
                 info!(target: "HLWD", "reset_ahb={val:08x}");
+                let prev = self.reset_ahb;
                 self.reset_ahb = val;
+                return Ok(Some(BusTask::AhbReset(val, prev)));
             },
             0x188 => {
                 self.spare0 = val;
@@ -724,6 +731,51 @@ impl Bus {
         || self.hlwd.ai.irq_pending()
         || self.hlwd.reset_requested.is_some()
         || self.hlwd.task.is_some()
+    }
+    pub(crate) fn handle_ahb_reset(&mut self, val: u32, prev: u32) {
+        const RST_AES: u32 = 1 << 1;
+        const RST_SHA: u32 = 1 << 2;
+        const RST_NAND: u32 = 1 << 3;
+        const RST_SDI: u32 = 1 << 7;
+        const RST_USB: u32 = 1 << 8;
+
+        // These are active-low reset lines
+        let entered_reset = prev & !val;
+
+        if entered_reset & RST_AES != 0 {
+            self.aes = AesInterface::new();
+        }
+        self.aes.ahb_reset_asserted = val & RST_AES == 0;
+
+        if entered_reset & RST_SHA != 0 {
+            self.sha = ShaInterface::new();
+        }
+        self.sha.ahb_reset_asserted = val & RST_SHA == 0;
+
+        if entered_reset & RST_NAND != 0 {
+            self.nand.reset();
+        }
+        self.nand.ahb_reset_asserted = val & RST_NAND == 0;
+
+        if entered_reset & RST_SDI != 0 {
+            self.sd0.reset();
+            self.sd1.reset();
+            self.sdhc_sync_irq(SdhcSlot::Sd0);
+            self.sdhc_sync_irq(SdhcSlot::Sd1);
+        }
+        self.sd0.ahb_reset_asserted = val & RST_SDI == 0;
+        self.sd1.ahb_reset_asserted = val & RST_SDI == 0;
+
+        if entered_reset & RST_USB != 0 {
+            self.ohci0 = OhcInterface { idx: 0, ..Default::default() };//::new(0)
+            self.ohci1 = OhcInterface { idx: 1, ..Default::default() };//::new(1)
+            self.ehci = EhcInterface::new();
+            // self.handle_task_ohci_irq_sync(0);
+            // self.handle_task_ohci_irq_sync(1);
+        }
+        self.ohci0.ahb_reset_asserted = val & RST_USB == 0;
+        self.ohci1.ahb_reset_asserted = val & RST_USB == 0;
+        self.ehci.ahb_reset_asserted = val & RST_USB == 0;
     }
 }
 

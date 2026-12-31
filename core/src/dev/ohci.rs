@@ -1,6 +1,6 @@
 
 use anyhow::bail;
-use log::debug;
+use log::{debug, warn};
 
 use crate::bus::prim::*;
 use crate::bus::mmio::*;
@@ -36,12 +36,16 @@ pub struct OhcInterface {
     pub rh_status: u32,
     pub rh_port_status_a: u32,
     pub rh_port_status_b: u32,
-
+    pub(crate) ahb_reset_asserted: bool,
 }
 
 impl MmioDevice for OhcInterface {
     type Width = u32;
     fn read(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
+        if self.ahb_reset_asserted {
+            warn!(target: "XHCI", "Attempted to access OhciInterface while under AHB reset");
+            return Ok(BusPacket::Word(0));
+        }
         let val = match off {
             0x00 => 0x0000_0110,
             // NOTE: Everything is wired to 0 in skyeye; good enough for now
@@ -58,6 +62,10 @@ impl MmioDevice for OhcInterface {
         Ok(BusPacket::Word(val))
     }
     fn write(&mut self, _access: AccessContext, off: usize, val: u32) -> anyhow::Result<Option<BusTask>> {
+        if self.ahb_reset_asserted {
+            warn!(target: "HLWD", "Attempted to access OhciInterface while under AHB reset");
+            return Ok(None);
+        }
         debug!(target: "XHCI", "OH{} write {val:08x} at {off:x}", self.idx);
         match off {
             0x04 => self.ctrl = val,

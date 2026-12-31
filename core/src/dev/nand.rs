@@ -1,6 +1,6 @@
 pub mod util;
 use anyhow::bail;
-use log::{info, debug};
+use log::{info, debug, warn};
 use std::path::Path;
 
 use crate::dev::nand::util::*;
@@ -132,6 +132,8 @@ pub struct NandInterface {
     pub data: Backing,
     /// Set of registers associated with this interface.
     pub reg: NandRegisters,
+    pub(crate) ahb_reset_asserted: bool,
+    io_gen: u32,
 }
 impl NandInterface {
     /// Create a new instance of the NAND interface.
@@ -155,10 +157,13 @@ impl NandInterface {
         Ok(NandInterface {
             data: Arc::new(Mutex::new(data)),
             reg,
+            ahb_reset_asserted: false,
+            io_gen: 0,
         })
     }
     /// Reset the controller registers. The flash contents are untouched.
     pub fn reset(&mut self) {
+        self.io_gen = self.io_gen.wrapping_add(1);
         self.reg = NandRegisters {
             ctrl: 0, cfg: 0, addr1: 0, addr2: 0, databuf: 0, eccbuf: 0, unk: 0,
             _cycle: 0, current_page: 0, current_poff: 0,
@@ -199,6 +204,10 @@ impl NandInterface {
 impl MmioDevice for NandInterface {
     type Width = u32;
     fn read(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
+        if self.ahb_reset_asserted {
+            warn!(target: "NAND", "Attempted to read NAND interface while under AHB reset");
+            return Ok(BusPacket::Word(0));
+        }
         let val = match off { 
             //0x00 => self.reg.ctrl,
             // The busy bit stays set until the I/O worker finishes the command
@@ -218,6 +227,10 @@ impl MmioDevice for NandInterface {
     }
 
     fn write(&mut self, _access: AccessContext, off: usize, val: u32) -> anyhow::Result<Option<BusTask>> {
+        if self.ahb_reset_asserted {
+            warn!(target: "NAND", "Attempted to write NAND interface while under AHB reset");
+            return Ok(None);
+        }
         match off {
             0x00 => {
                 // When this bit is set, emit command to NAND flash
@@ -281,13 +294,19 @@ impl Bus {
             backing: self.nand.data.clone(),
             off,
             op: IoOp::Read { len },
-            kind: IoKind::NandRead { databuf: reg.databuf, eccbuf: reg.eccbuf, len, irq: cmd.irq },
+            kind: IoKind::NandRead {
+                databuf: reg.databuf, eccbuf: reg.eccbuf, len, irq: cmd.irq,
+                io_gen: self.nand.io_gen,
+            },
         });
         Ok(())
     }
 
     /// The NAND page read finished on the I/O worker: do the DMA and complete the command.
-    pub(crate) fn handle_io_nand_read(&mut self, databuf: u32, eccbuf: u32, len: usize, irq: bool, result: Result<Vec<u8>, String>) -> anyhow::Result<()> {
+    pub(crate) fn handle_io_nand_read(&mut self, databuf: u32, eccbuf: u32, len: usize, irq: bool, io_gen: u32, result: Result<Vec<u8>, String>) -> anyhow::Result<()> {
+        if io_gen != self.nand.io_gen {
+            return Ok(());
+        }
         let mut local_buf = match result {
             Ok(b) => b,
             Err(e) => bail!("NAND read failed on host: {e}"),

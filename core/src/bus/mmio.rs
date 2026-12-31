@@ -281,6 +281,7 @@ impl Bus {
                     BusTask::ViIrqSync => self.handle_task_vi_irq_sync(),
                     BusTask::PeIrqSync => self.handle_task_pe_irq_sync(),
                     BusTask::ExiDma { channel } => self.handle_task_exi_dma(channel)?,
+                    BusTask::AhbReset(val, prev) => self.handle_ahb_reset(val, prev),
                 }
             } else {
                 idx += 1;

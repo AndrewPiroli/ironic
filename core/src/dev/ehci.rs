@@ -1,6 +1,8 @@
 
 use anyhow::bail;
 
+use log::warn;
+
 use crate::bus::prim::*;
 use crate::bus::mmio::*;
 use crate::bus::task::*;
@@ -15,6 +17,7 @@ pub struct EhcInterface {
     pub unk_b0: u32,
     pub unk_b4: u32,
     pub unk_cc: u32,
+    pub(crate) ahb_reset_asserted: bool,
 }
 const USBCMD_RUN: u32 = 1 << 0;
 const USBCMD_RESET: u32 = 1 << 1;
@@ -32,6 +35,7 @@ impl EhcInterface {
             unk_b0: 0,
             unk_b4: 0,
             unk_cc: 0,
+            ahb_reset_asserted: false,
         }
     }
 }
@@ -40,6 +44,10 @@ impl MmioDevice for EhcInterface {
     type Width = u32;
 
     fn read(&self, _access: AccessContext, off: usize) -> anyhow::Result<BusPacket> {
+        if self.ahb_reset_asserted {
+            warn!(target: "XHCI", "Attempted to access EHCI interface while under AHB reset");
+            return Ok(BusPacket::Word(0));
+        }
         let val = match off {
             /*
              * The real intended value is 0x10, but it appears like this due
@@ -60,6 +68,10 @@ impl MmioDevice for EhcInterface {
     }
 
     fn write(&mut self, _access: AccessContext, off: usize, val: u32) -> anyhow::Result<Option<BusTask>> {
+        if self.ahb_reset_asserted {
+            warn!(target: "XHCI", "Attempted to access EHCI interface while under AHB reset");
+            return Ok(None);
+        }
         match off {
             0x10 => {
                 if val & USBCMD_RESET != 0 {

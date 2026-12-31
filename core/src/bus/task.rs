@@ -62,6 +62,9 @@ pub enum BusTask {
     /// TODO: this seems to trigger in other situations as well, yet this is undoubtedly its
     /// purpose, since MIOS uses it as such, and IOS ignores it
     SysReset,
+
+    /// HW_RESET_AHB changed
+    AhbReset(u32, u32),
 }
 
 /// An entry kept by the [Bus], representing some task to-be-completed.
